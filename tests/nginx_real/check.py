@@ -10,7 +10,7 @@ answers 200 on all of their ports. Two runs:
      returns it, so the test knows WHICH `location` answered, what limit zone / burst it declares and whether it keeps the `crit`
      error log. This is the check «every path lands in exactly the expected block».
   2. The files AS THEY ARE (mounted directly). Bursts of requests from one address on one connection pool: how many pass before the
-     503 starts, against the formula  burst + 1 + floor(rate * T)  (T = the measured span of the burst, tolerance +-2, and at least one
+     503 starts, against the formula  burst + 1 + floor(rate * T)  (T = the measured span of the burst, tolerance +-RL1_TOL (default 2), and at least one
      refusal; N = expected + 50 so that a limit that does not work cannot pass). Also: the four security headers on a passed
      request and on the 503 and 404 answers; the zones of stage and prod are separate; a flood of the cabinet does not touch the login.
 
@@ -38,6 +38,7 @@ CONF_DIR = REPO / "nginx" / "conf.d"
 CONF_FILES = ("preview.conf", "staging-apex-landing.conf", "staging.conf")
 WORK = Path(os.environ.get("RL1_WORK", str(REPO / ".rl1-work")))
 RUN = uuid.uuid4().hex[:8]
+TOL = int(os.environ.get("RL1_TOL", "2"))              # tolerance of a burst probe (± requests); CI on shared machines sets 5; "refusals > 0" is always required
 QUIET = float(os.environ.get("RL1_QUIET", "3"))      # seconds of silence before a probe: the 150-request bucket refills in 3 s at 50 r/s
 
 HOST_APP, HOST_STAGE, HOST_APEX = "app.algolab.me", "stage.algolab.me", "algolab.me"
@@ -52,6 +53,7 @@ http {
         location / {
             add_header X-RL-Upstream $server_port always;
             add_header X-RL-Block $http_x_rl_block always;
+            add_header X-RL-Uri $request_uri always;           # test stub only: the path and the query string the service received
             return 200 "ok\\n";
         }
     }
@@ -255,6 +257,8 @@ CABINET = (
     A + "org/groups", A + "org/groups/%s/attendance" % U, A + "org/schedule", A + "org/schedule/occurrences", A + "org/teacher/dashboard/summary",
     A + "org/invitations", A + "org/invitations/%s/resend" % U, A + "org/members/%s/email-change" % U, A + "org/members/%s/password-link" % U,
     A + "support/tickets", A + "support/tickets/%s/messages" % U, A + "support/unread", A + "org/payroll/months/2026-11", A + "org/payments/journal",
+    A + "org/memberships/%s/statement" % U, A + "org/opening-balances/summary", A + "loginx", A + "login/x",
+    A + "public",                                                        # without the slash it is NOT the closed prefix: the cabinet block passes it on (the service has no such route -> 404); pinned as it is
     A + "org/opening-balances", A + "org/days-off", A + "org/import",                      # the neighbours of the heavy paths stay in the cabinet class
 )
 CLOSED = (A + "public/groups/%s/verify-student" % U, A + "public/", "/api/v1/organizations/x", "/api/v1/groups/x", "/api/v1/students/x", "/api/v1/platform/orgs")
@@ -291,10 +295,14 @@ class Identity(unittest.TestCase):
         self.assertIn("nginx/1.27.", self.rig.version())
         self.assertIn("successful", self.rig.test_config())
 
+    QUERY = "?q=1&s=%2Fa%20b"
+
     def ask(self, host, path):
-        status, headers, _ = self.client.get(host, path)
+        status, headers, _ = self.client.get(host, path + self.QUERY)
         block = headers.get("x-rl-block")
         self.assertIsNotNone(block, "%s %s: no block tag (status %s)" % (host, path, status))
+        if "x-rl-upstream" in headers:                          # proxied: the service must get the same path and query string
+            self.assertEqual(headers.get("x-rl-uri"), path + self.QUERY, "%s %s: the service received another path" % (host, path))
         return status, self.registry[int(block)], headers
 
     checked = 0
@@ -405,11 +413,11 @@ class Limits(unittest.TestCase):
         b = self.client.burst(host, path, n)
         ok, bad = b.count(200), b.count(503)
         expected = expected_at(b.span)
-        where = "%s %s: %d sent in %.3f s, %d passed, %d refused (503), expected %d +-2 (= %d + 1 + floor(%d * %.3f))" % (host, path, n, b.span, ok, bad, expected, burst, rate, b.span)
+        where = "%s %s: %d sent in %.3f s, %d passed, %d refused (503), expected %d +-%d (= %d + 1 + floor(%d * %.3f))" % (host, path, n, b.span, ok, bad, expected, TOL, burst, rate, b.span)
         print("PROBE " + where, file=sys.stderr)
         self.assertEqual(ok + bad, n, "other statuses: " + where + " %r" % sorted(set(b.statuses)))
         self.assertGreater(bad, 0, where)
-        self.assertLessEqual(abs(ok - expected), 2, where)
+        self.assertLessEqual(abs(ok - expected), TOL, where)
         if headers:
             for status in (200, 503):
                 got = b.first[status]

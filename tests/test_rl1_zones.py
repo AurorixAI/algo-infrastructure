@@ -63,6 +63,19 @@ class Closed(unittest.TestCase):
             self.assertIn("proxy_pass", next(b for k, p, b in locations(text(name)) if p == r"^/api/v1/students/[^/]+/exam-history$"), name)
 
 
+class ClientAddress(unittest.TestCase):
+    def test_every_location_proxying_to_the_auth_service_sets_the_client_address_headers(self):
+        """The limits of the server itself (rate_limit.py) count by these two headers; without them every client is the nginx address."""
+        seen = 0
+        for name in FILES:
+            for kind, pattern, body in locations(text(name)):
+                if re.search(r"proxy_pass\s+http://auth[/;]", body):
+                    seen += 1
+                    self.assertRegex(body, r"proxy_set_header\s+X-Real-IP\s+\$remote_addr\s*;", f"{name} {pattern}: no X-Real-IP")
+                    self.assertRegex(body, r"proxy_set_header\s+X-Forwarded-For\s+\$(?:remote_addr|proxy_add_x_forwarded_for)\s*;", f"{name} {pattern}: no X-Forwarded-For")
+        self.assertGreaterEqual(seen, 6)
+
+
 class NoHeaderInLocations(unittest.TestCase):
     def test_no_location_adds_a_header(self):
         for name in FILES:

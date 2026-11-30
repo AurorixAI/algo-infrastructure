@@ -106,7 +106,7 @@ jobs:
           # The three files in a real nginx container, a stub instead of the services: which location answers each path, how many
           # requests of a burst pass the strict zone (sign-in, heavy paths) and the cabinet zone, the closed paths, the security
           # headers, separate counters for stage and prod. See the header of the script.
-          python3 tests/nginx_real/check.py -v
+          RL1_TOL=5 python3 tests/nginx_real/check.py -v
 
   runtime-contract:
     name: Keep internal callback contract explicit

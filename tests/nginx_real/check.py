@@ -285,6 +285,7 @@ class Identity(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.rig.stop()
+        print("IDENTITY %d (host, path) pairs matched against their expected block" % cls.checked, file=sys.stderr)
 
     def test_00_version_and_config(self):
         self.assertIn("nginx/1.27.", self.rig.version())
@@ -296,7 +297,10 @@ class Identity(unittest.TestCase):
         self.assertIsNotNone(block, "%s %s: no block tag (status %s)" % (host, path, status))
         return status, self.registry[int(block)], headers
 
+    checked = 0
+
     def expect(self, f, path, kind):
+        Identity.checked += 1
         status, b, h = self.ask(f.host, path)
         where = "%s %s -> block `%s %s` of %s (zone=%s burst=%s crit=%s)" % (f.host, path, b["modifier"], b["pattern"], b["file"], b["zone"], b["burst"], b["crit"])
         if kind == "closed":
@@ -402,6 +406,7 @@ class Limits(unittest.TestCase):
         ok, bad = b.count(200), b.count(503)
         expected = expected_at(b.span)
         where = "%s %s: %d sent in %.3f s, %d passed, %d refused (503), expected %d +-2 (= %d + 1 + floor(%d * %.3f))" % (host, path, n, b.span, ok, bad, expected, burst, rate, b.span)
+        print("PROBE " + where, file=sys.stderr)
         self.assertEqual(ok + bad, n, "other statuses: " + where + " %r" % sorted(set(b.statuses)))
         self.assertGreater(bad, 0, where)
         self.assertLessEqual(abs(ok - expected), 2, where)

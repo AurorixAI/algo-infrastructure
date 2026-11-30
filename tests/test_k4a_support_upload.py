@@ -52,11 +52,14 @@ class SupportUploadHasItsOwnLimit(unittest.TestCase):
         for conf, marker in BLOCKS:
             block = server_block((CONF / conf).read_text(encoding="utf-8"), marker)
             upload = chosen(block, UPLOAD)[2]
-            twin = chosen(block, "/api/v1/auth/login")[2]
+            twin = chosen(block, "/api/v1/auth/me")[2]                          # RATE-LIMIT-1: the prefix location of the cabinet (it was `login` while both shared one zone)
+            strict = chosen(block, "/api/v1/auth/login")[2]
             for header in PROXY_HEADERS:
                 self.assertRegex(upload, rf"proxy_set_header\s+{header}\s", f"{conf}: {header}")
             self.assertRegex(upload, r"limit_req\s+zone=\w+\s+burst=20\s+nodelay;", conf)
-            self.assertEqual(re.search(r"limit_req\s+zone=(\w+)", upload).group(1), re.search(r"limit_req\s+zone=(\w+)", twin).group(1), conf)
+            # a screenshot is a write the size of a file: it keeps the STRICT class (the zone of the sign-in), not the roomy zone of the cabinet
+            self.assertEqual(re.search(r"limit_req\s+zone=(\w+)", upload).group(1), re.search(r"limit_req\s+zone=(\w+)", strict).group(1), conf)
+            self.assertNotEqual(re.search(r"limit_req\s+zone=(\w+)", upload).group(1), re.search(r"limit_req\s+zone=(\w+)", twin).group(1), conf)
             self.assertEqual(re.search(r"proxy_pass\s+(\S+?)(/api/v1/auth/)?;", upload).group(1).rstrip("/"), re.search(r"proxy_pass\s+(\S+?)(/api/v1/auth/)?;", twin).group(1).rstrip("/"), conf)
 
     def test_the_download_and_the_other_methods_of_the_neighbour_paths_are_not_caught_by_the_regex(self):

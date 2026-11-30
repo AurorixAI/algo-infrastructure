@@ -13,7 +13,11 @@ APIS = (
     "/api/v1/auth/password-links/TOKEN3", "/api/v1/auth/email-change/TOKEN4", "/api/v1/auth/invite/CODE5", "/api/v1/auth/diagnostic/CODE6",
     "/api/v1/exams/by-code/CODE7", "/api/v1/exams/by-code/CODE7/session-status/SESSION1",
 )
-NOT_TOKEN = ("/api/v1/auth/login", "/api/v1/auth/me", "/login", "/owner/dashboard")   # no token: the ordinary log level stays
+NOT_TOKEN = (                                                                        # no token: the ordinary log level stays
+    "/api/v1/auth/login", "/api/v1/auth/password/forgot", "/api/v1/auth/apply",     # RATE-LIMIT-1: the strict sign-in block has NO `crit`, the refusals of a password guess stay visible
+    "/api/v1/auth/org/payroll/months/2026-11/export.xlsx", "/api/v1/auth/org/import/commit",   # the strict block of the heavy paths
+    "/api/v1/auth/me", "/login", "/owner/dashboard",
+)
 
 
 def server_block(text: str, marker: str) -> str:

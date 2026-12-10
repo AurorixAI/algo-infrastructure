@@ -251,7 +251,9 @@ HEAVY = (
     A + "org/payments/journal/export", A + "org/memberships/%s/statement/export" % U,
     A + "org/groups/%s/attendance/reconcile" % U, A + "org/groups/%s/attendance/reconcile/cancel" % U, A + "org/days-off/%s/apply" % U,
 )
-TOKENS = (A + "password-links/abc", A + "invite/abc", A + "invite/accept", A + "email-change/abc", A + "diagnostic/abc", A + "diagnostic/abc/confirm")
+TOKENS = (A + "password-links/abc", A + "invite/abc", A + "invite/accept", A + "email-change/abc",
+          A + "diagnostic/abc/x/y", A + "diagnostic/", A + "diagnostic/abc/confirm/x")          # R1-A I1: deeper or shorter than the two routes of the entrance stay on the strict token block
+DIAG_ENTRY = (A + "diagnostic/abc", A + "diagnostic/abc/", A + "diagnostic/abc/confirm", A + "diagnostic/abc/confirm/")   # R1-A I1: the entrance of a diagnostic (view of a code, confirm)
 CABINET = (
     A + "me", A + "refresh", A + "logout", A + "org", A + "org/stats", A + "org/members", A + "org/students", A + "org/students/%s/profile" % U,
     A + "org/groups", A + "org/groups/%s/attendance" % U, A + "org/schedule", A + "org/schedule/occurrences", A + "org/teacher/dashboard/summary",
@@ -270,11 +272,11 @@ OPEN_PORTS = (  # no limit_req on the way (exams and diagnostics were never unde
 
 class Facts:
     """Per host: the names of the zones that count as the strict class / the cabinet class."""
-    def __init__(self, host, strict, cabinet):
-        self.host, self.strict, self.cabinet = host, strict, cabinet
+    def __init__(self, host, strict, cabinet, diag=None):
+        self.host, self.strict, self.cabinet, self.diag = host, strict, cabinet, diag      # diag: the zone of the entrance (None on the apex alias: it stays on the strict token block)
 
 
-HOSTS = (Facts(HOST_APP, "auth", "cabinet"), Facts(HOST_STAGE, "preview_auth", "preview_cabinet"), Facts(HOST_APEX, "auth", "cabinet"))
+HOSTS = (Facts(HOST_APP, "auth", "cabinet", "diag_entry"), Facts(HOST_STAGE, "preview_auth", "preview_cabinet", "preview_diag_entry"), Facts(HOST_APEX, "auth", "cabinet"))
 
 
 class Identity(unittest.TestCase):
@@ -322,6 +324,10 @@ class Identity(unittest.TestCase):
             self.assertEqual(b["crit"], kind == "strict_crit", where)              # the login block keeps the failures of the limit visible in error.log (R2-6)
             if kind == "strict_attach":
                 self.assertEqual(b["body_limit"], "3m", where)
+        elif kind == "diag":
+            self.assertEqual((b["zone"], b["burst"]), (f.diag, 300), where)
+            self.assertTrue(b["crit"], where)                                         # the code is in the path: no request line in error.log
+            self.assertEqual(b["pattern"], r"^/api/v1/auth/diagnostic/[^/]+(/confirm)?/?$", where)
         elif kind == "cabinet":
             self.assertEqual((b["zone"], b["burst"]), (f.cabinet, 150), where)
             self.assertFalse(b["crit"], where)
@@ -341,6 +347,9 @@ class Identity(unittest.TestCase):
             for p in TOKENS:
                 with self.subTest(host=f.host, path=p):
                     self.expect(f, p, "strict_crit")
+            for p in DIAG_ENTRY:
+                with self.subTest(host=f.host, path=p):
+                    self.expect(f, p, "diag" if f.diag else "strict_crit")
             with self.subTest(host=f.host, path="attachments"):
                 self.expect(f, A + "support/tickets/%s/attachments" % U, "strict_attach")
             with self.subTest(host=f.host, path="public demo form"):
@@ -405,21 +414,21 @@ class Limits(unittest.TestCase):
     def tearDownClass(cls):
         cls.rig.stop()
 
-    def probe(self, host, path, rate, burst, n=None, headers=True):
+    def probe(self, host, path, rate, burst, n=None, headers=True, refused=503):
         """Quiet, then a burst; the number that passed must meet burst + 1 + floor(rate * T) within +-2, and there must be refusals."""
         time.sleep(QUIET)
         expected_at = lambda t: burst + 1 + int(math.floor(rate * t))
         n = n or expected_at(1.0) + 50 + (burst if burst > 100 else 0)
         b = self.client.burst(host, path, n)
-        ok, bad = b.count(200), b.count(503)
+        ok, bad = b.count(200), b.count(refused)
         expected = expected_at(b.span)
-        where = "%s %s: %d sent in %.3f s, %d passed, %d refused (503), expected %d +-%d (= %d + 1 + floor(%d * %.3f))" % (host, path, n, b.span, ok, bad, expected, TOL, burst, rate, b.span)
+        where = "%s %s: %d sent in %.3f s, %d passed, %d refused (%d), expected %d +-%d (= %d + 1 + floor(%d * %.3f))" % (host, path, n, b.span, ok, bad, refused, expected, TOL, burst, rate, b.span)
         print("PROBE " + where, file=sys.stderr)
         self.assertEqual(ok + bad, n, "other statuses: " + where + " %r" % sorted(set(b.statuses)))
         self.assertGreater(bad, 0, where)
         self.assertLessEqual(abs(ok - expected), TOL, where)
         if headers:
-            for status in (200, 503):
+            for status in (200, refused):
                 got = b.first[status]
                 for name in REQUIRED_HEADERS[host]:
                     self.assertIn(name, got, "%s: no %s on a %d answer" % (where, name, status))
@@ -447,6 +456,17 @@ class Limits(unittest.TestCase):
     def test_07_forgot_password_and_a_code_page_stay_strict(self):
         self.probe(HOST_APP, A + "password/forgot", 10, 20, headers=False)
         self.probe(HOST_APP, A + "invite/abc", 10, 20, headers=False)
+
+    def test_07b_the_diagnostic_entrance_has_its_own_roomy_zone_and_a_429_with_retry_after(self):
+        """R1-A I1: 50 r/s, reserve 300 (301 at once); the refusal is a 429 with `Retry-After: 2` and the security headers of the server; the strict zone is a different counter."""
+        for host in (HOST_APP, HOST_STAGE):
+            b = self.probe(host, A + "diagnostic/ABCDEFGH", 50, 300, refused=429)
+            self.assertEqual(b.first[429].get("retry-after"), "2", host)
+            self.assertNotIn("retry-after", b.first[200], host)
+            self.assertEqual(self.client.get(host, A + "login")[0], 200, "%s: a flood of the entrance reached the strict zone of the sign-in" % host)
+
+    def test_07c_the_apex_alias_keeps_the_diagnostic_paths_on_the_strict_zone(self):
+        self.probe(HOST_APEX, A + "diagnostic/ABCDEFGH", 10, 20, headers=False)
 
     def test_08_exams_stay_outside_the_limit(self):
         time.sleep(QUIET)

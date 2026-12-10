@@ -31,18 +31,26 @@ class Zones(unittest.TestCase):
             "cabinet": ("staging.conf", "$binary_remote_addr", "10m", "50r/s"),
             "preview_auth": ("preview.conf", "$binary_remote_addr", "10m", "10r/s"),
             "preview_cabinet": ("preview.conf", "$binary_remote_addr", "10m", "50r/s"),
+            # R1-A I1: the entrance of a diagnostic (own counter, new names: a name used twice passes `nginx -t` and is refused on reload)
+            "diag_entry": ("staging.conf", "$binary_remote_addr", "10m", "50r/s"),
+            "preview_diag_entry": ("preview.conf", "$binary_remote_addr", "10m", "50r/s"),
         })
 
     def test_every_limit_names_a_defined_zone_and_the_roomy_zones_sit_only_on_the_cabinet_prefix(self):
-        defined = {"auth", "cabinet", "preview_auth", "preview_cabinet"}
+        defined = {"auth", "cabinet", "preview_auth", "preview_cabinet", "diag_entry", "preview_diag_entry"}
         for name in FILES:
             for kind, pattern, body in locations(text(name)):
                 for zone, burst in re.findall(r"limit_req\s+zone=(\w+)\s+burst=(\d+)\s+nodelay;", body):
                     self.assertIn(zone, defined, f"{name} {pattern}")
-                    if zone.endswith("cabinet"):
+                    if zone.endswith("diag_entry"):
+                        # R1-A I1: only the two routes of the entrance (regex, ABOVE the token block), burst 300, a 429 of its own
+                        self.assertEqual((kind, pattern, burst), ("regex", r"^/api/v1/auth/diagnostic/[^/]+(/confirm)?/?$", "300"), f"{name}: the diagnostic zone outside its entrance regex")
+                        self.assertRegex(body, r"limit_req_status\s+429;", f"{name}: the refusal of the entrance must be a 429")
+                    elif zone.endswith("cabinet"):
                         self.assertEqual((kind, pattern, burst), ("prefix", "/api/v1/auth/", "150"), f"{name}: the cabinet zone outside the cabinet prefix")
                     else:
                         self.assertEqual(burst, "20", f"{name} {pattern}")
+                        self.assertNotIn("limit_req_status", body, f"{name} {pattern}: the strict zones keep the default 503")
                 self.assertEqual(len(re.findall(r"\blimit_req\s", body)), len(re.findall(r"limit_req\s+zone=\w+\s+burst=\d+\s+nodelay;", body)), f"{name} {pattern}")
 
     def test_each_product_block_has_the_cabinet_prefix_with_its_zone(self):

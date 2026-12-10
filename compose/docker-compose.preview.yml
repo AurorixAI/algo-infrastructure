@@ -52,6 +52,7 @@ services:
       retries: 5
     restart: unless-stopped
     mem_limit: 256m
+    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     networks:
       - algo-internal
 
@@ -74,6 +75,7 @@ services:
       retries: 5
     restart: unless-stopped
     mem_limit: 256m
+    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     networks:
       - algo-internal
 
@@ -96,6 +98,7 @@ services:
       retries: 5
     restart: unless-stopped
     mem_limit: 256m
+    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     networks:
       - algo-internal
 
@@ -118,6 +121,7 @@ services:
       retries: 5
     restart: unless-stopped
     mem_limit: 256m
+    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     networks:
       - algo-internal
 
@@ -137,6 +141,7 @@ services:
       retries: 5
     restart: unless-stopped
     mem_limit: 64m
+    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     networks:
       - algo-internal
 
@@ -154,6 +159,7 @@ services:
       retries: 5
     restart: unless-stopped
     mem_limit: 64m
+    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     networks:
       - algo-internal
 
@@ -171,6 +177,7 @@ services:
       retries: 5
     restart: unless-stopped
     mem_limit: 64m
+    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     networks:
       - algo-internal
 
@@ -188,6 +195,7 @@ services:
       retries: 5
     restart: unless-stopped
     mem_limit: 64m
+    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     networks:
       - algo-internal
 
@@ -266,6 +274,9 @@ services:
       start_period: 40s
     restart: unless-stopped
     mem_limit: 384m
+    memswap_limit: 384m  # R1-A I5: = mem_limit: a container of stage may not push its memory to the swap shared with production
+    cpus: 1.0  # R1-A I5: a ceiling for stage; builds on the server run outside it
+    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     networks:
       - algo-internal
       - algo-edge
@@ -328,6 +339,9 @@ services:
       start_period: 20s
     restart: unless-stopped
     mem_limit: 512m
+    memswap_limit: 512m  # R1-A I5: = mem_limit: a container of stage may not push its memory to the swap shared with production
+    cpus: 1.0  # R1-A I5: a ceiling for stage; builds on the server run outside it
+    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     networks:
       - algo-internal
       - algo-edge
@@ -375,6 +389,9 @@ services:
       start_period: 20s
     restart: unless-stopped
     mem_limit: 1g
+    memswap_limit: 1g  # R1-A I5: = mem_limit: a container of stage may not push its memory to the swap shared with production
+    cpus: 1.5  # R1-A I5: a ceiling for stage; builds on the server run outside it
+    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     networks:
       - algo-internal
       - algo-edge
@@ -423,6 +440,9 @@ services:
       start_period: 20s
     restart: unless-stopped
     mem_limit: 512m
+    memswap_limit: 512m  # R1-A I5: = mem_limit: a container of stage may not push its memory to the swap shared with production
+    cpus: 0.5  # R1-A I5: a ceiling for stage; builds on the server run outside it
+    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     networks:
       - algo-internal
       - algo-edge
@@ -466,6 +486,9 @@ services:
         condition: service_healthy
     restart: unless-stopped
     mem_limit: 512m
+    memswap_limit: 512m  # R1-A I5: = mem_limit: a container of stage may not push its memory to the swap shared with production
+    cpus: 1.0  # R1-A I5: a ceiling for stage; builds on the server run outside it
+    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     networks:
       - algo-internal
       - algo-edge
@@ -484,6 +507,7 @@ services:
       - CONTACT_EMAIL=${CONTACT_EMAIL:-}
       - RESEND_API_KEY=${RESEND_API_KEY:-}
     restart: unless-stopped
+    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     networks:
       - algo-internal
       - algo-edge

@@ -253,6 +253,8 @@ services:
       retries: 3
       start_period: 40s
     restart: unless-stopped
+    # R1-A I5: weight 1024 against 128 of stage on the same machine: when the processor is short, production gets ~8x of stage; nothing is taken when stage is idle
+    cpu_shares: 1024
     networks:
       - algo-internal
 
@@ -310,6 +312,8 @@ services:
       retries: 3
       start_period: 20s
     restart: unless-stopped
+    # R1-A I5: weight 1024 against 128 of stage on the same machine: when the processor is short, production gets ~8x of stage; nothing is taken when stage is idle
+    cpu_shares: 1024
     networks:
       - algo-internal
 
@@ -355,6 +359,9 @@ services:
       retries: 3
       start_period: 20s
     restart: unless-stopped
+    # R1-A I5: weight 1024 against 128 of stage on the same machine: when the processor is short, production gets ~8x of stage; nothing is taken when stage is idle
+    cpu_shares: 1024
+    cpus: 2.0  # R1-A I5: the PDF render (Chromium + node) must not take more than two of the four cores from the payments of the same machine
     mem_limit: 1536m
     networks:
       - algo-internal
@@ -400,6 +407,8 @@ services:
       retries: 3
       start_period: 20s
     restart: unless-stopped
+    # R1-A I5: weight 1024 against 128 of stage on the same machine: when the processor is short, production gets ~8x of stage; nothing is taken when stage is idle
+    cpu_shares: 1024
     volumes:
       - content-figures:/data/figures
     networks:
@@ -443,6 +452,8 @@ services:
       exam-service:
         condition: service_healthy
     restart: unless-stopped
+    # R1-A I5: weight 1024 against 128 of stage on the same machine: when the processor is short, production gets ~8x of stage; nothing is taken when stage is idle
+    cpu_shares: 1024
     networks:
       - algo-internal
 

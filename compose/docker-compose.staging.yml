@@ -318,6 +318,7 @@ services:
       context: ../../exam-service
       dockerfile: Dockerfile
     container_name: algo-staging-exam
+    init: true  # R1-A I5: reaps the orphaned Chromium / node of a PDF render when a worker is killed (as diagnostic-service does, DIAG-6)
     logging: *default-logging
     environment:
       REPORT_NARRATIVE_ENABLED: ${REPORT_NARRATIVE_ENABLED:-true}
@@ -341,6 +342,7 @@ services:
       MAX_TASKS_PER_EXAM: ${MAX_TASKS_PER_EXAM:-50}
       MAX_VARIANTS: ${MAX_VARIANTS:-30}
       DEFAULT_TIME_MINUTES: ${DEFAULT_TIME_MINUTES:-45}
+      MALLOC_ARENA_MAX: "2"  # R1-A I5: glibc keeps few arenas per process: the memory of the two workers stops growing with every thread of a PDF render
     depends_on:
       exam-db:
         condition: service_healthy

@@ -218,6 +218,7 @@ services:
       - DB_MAX_OVERFLOW=${DB_MAX_OVERFLOW:-28}
       - DB_POOL_TIMEOUT=${DB_POOL_TIMEOUT:-5}
       - THREAD_POOL_SIZE=${THREAD_POOL_SIZE:-40}
+      - MALLOC_ARENA_MAX=2  # R1-B: glibc keeps few arenas per process: the memory of the two workers does not grow with every thread (as the exam, R1-A I5)
       - SMTP_TIMEOUT_SECONDS=${SMTP_TIMEOUT_SECONDS:-5}
       - SMTP_DEADLINE_SECONDS=${SMTP_DEADLINE_SECONDS:-10}
       - FRONTEND_URL=${FRONTEND_URL:?FRONTEND_URL is required}

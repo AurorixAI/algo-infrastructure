@@ -479,7 +479,12 @@ services:
   nginx:
     image: nginx:1.27-alpine
     container_name: algo-staging-nginx
-    logging: *default-logging
+    # R1-B: the access log is the only record of upstream_response_time for the speed gates; 10m x 3 holds minutes of a load run. Shared by stage and production.
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "10"
     ports:
       - "80:80"
       - "443:443"

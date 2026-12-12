@@ -273,8 +273,8 @@ services:
       retries: 3
       start_period: 40s
     restart: unless-stopped
-    mem_limit: 384m
-    memswap_limit: 384m  # R1-A I5: = mem_limit: a container of stage may not push its memory to the swap shared with production
+    mem_limit: 768m
+    memswap_limit: 768m  # R1-A I5: = mem_limit: a container of stage may not push its memory to the swap shared with production
     cpus: 1.0  # R1-A I5: a ceiling for stage; builds on the server run outside it
     cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     networks:
@@ -388,8 +388,8 @@ services:
       retries: 3
       start_period: 20s
     restart: unless-stopped
-    mem_limit: 1g
-    memswap_limit: 1g  # R1-A I5: = mem_limit: a container of stage may not push its memory to the swap shared with production
+    mem_limit: 1536m
+    memswap_limit: 1536m  # R1-A I5: = mem_limit: a container of stage may not push its memory to the swap shared with production
     cpus: 1.5  # R1-A I5: a ceiling for stage; builds on the server run outside it
     cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     networks:

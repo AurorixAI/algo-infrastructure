@@ -230,12 +230,12 @@ services:
       - SMTP_USER=${SMTP_USER:-}
       - SMTP_PASSWORD=${SMTP_PASSWORD:-}
       - SMTP_FROM=noreply@algolab.me
-      # AUTH-GATE: the fuse of concurrent requests and the pools of the auth server (the code defaults are the same; here they can be changed without a rebuild:
+      # AUTH-GATE: the fuse of concurrent requests and the pools of the auth server (two gunicorn workers, R1-B: per process L=16, C=10+28=38, 2L+6<=C; the pools of both = 76 of max_connections=100; changeable without a rebuild:
       # HTTP_CONCURRENCY_LIMIT=0 switches the fuse off). Rule: L < T and 2*L + 6 <= C, C = DB_POOL_SIZE + DB_MAX_OVERFLOW. The mail: one step 5 s, one letter 10 s.
-      - HTTP_CONCURRENCY_LIMIT=${HTTP_CONCURRENCY_LIMIT:-24}
+      - HTTP_CONCURRENCY_LIMIT=${HTTP_CONCURRENCY_LIMIT:-16}
       - HTTP_QUEUE_WAIT_SECONDS=${HTTP_QUEUE_WAIT_SECONDS:-3}
-      - DB_POOL_SIZE=${DB_POOL_SIZE:-20}
-      - DB_MAX_OVERFLOW=${DB_MAX_OVERFLOW:-40}
+      - DB_POOL_SIZE=${DB_POOL_SIZE:-10}
+      - DB_MAX_OVERFLOW=${DB_MAX_OVERFLOW:-28}
       - DB_POOL_TIMEOUT=${DB_POOL_TIMEOUT:-5}
       - THREAD_POOL_SIZE=${THREAD_POOL_SIZE:-40}
       - SMTP_TIMEOUT_SECONDS=${SMTP_TIMEOUT_SECONDS:-5}

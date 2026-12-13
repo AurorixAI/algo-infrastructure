@@ -235,6 +235,10 @@ services:
       - WEB_CONCURRENCY=${WEB_CONCURRENCY:-2}  # the number of gunicorn processes; changed only together with the limit and the pools above
       - HTTP_CONCURRENCY_LIMIT=${HTTP_CONCURRENCY_LIMIT:-16}
       - HTTP_QUEUE_WAIT_SECONDS=${HTTP_QUEUE_WAIT_SECONDS:-3}
+      # ALGO-79 (R1-C): the heavy reads of «Оплаты» have their own places (H <= L-4: 10 of 16) and their own wait; PAYMENTS_INDEX=1: readers share one calculation of the centre (0 = each calculates alone)
+      - HTTP_HEAVY_READ_LIMIT=${HTTP_HEAVY_READ_LIMIT:-10}
+      - HTTP_HEAVY_QUEUE_WAIT_SECONDS=${HTTP_HEAVY_QUEUE_WAIT_SECONDS:-8}
+      - PAYMENTS_INDEX=${PAYMENTS_INDEX:-1}
       - DB_POOL_SIZE=${DB_POOL_SIZE:-10}
       - DB_MAX_OVERFLOW=${DB_MAX_OVERFLOW:-28}
       - DB_POOL_TIMEOUT=${DB_POOL_TIMEOUT:-5}

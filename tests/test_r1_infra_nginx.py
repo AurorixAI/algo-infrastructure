@@ -116,5 +116,32 @@ class Gzip(unittest.TestCase):
                 self.assertRegex(block, r"gzip_proxied\s+any;")
 
 
+class ImportTimeout(unittest.TestCase):
+    """ALGO-78 (import 51.2/52): the two long calls of the import (preview, commit) wait 120 s on the server and in the cabinet, every other path of /auth/ 30 s;
+    the new block stands above the strict one (first matching regex wins) and keeps the limit zone, the burst and the headers of it (only the timeouts differ)."""
+    NEW = r"^/api/v1/auth/org/import/(preview|commit)/?$"
+    PLACES = ((PROD, "server_name app.algolab.me;"), (STAGE, "server_name stage.algolab.me;"), (APEX, "server_name algolab.me;"))
+
+    def test_the_long_import_calls_have_120s_and_the_rest_keep_30s(self):
+        for conf, marker in self.PLACES:
+            locs = locations(server_block(text(conf), marker))
+            patterns = [p for _, p, _ in locs]
+            bodies = dict((p, b) for _, p, b in locs)
+            self.assertIn(self.NEW, patterns, conf)
+            strict = next(p for p in patterns if p.startswith("^/api/v1/auth/org/(import/(template|preview|commit)|"))
+            self.assertLess(patterns.index(self.NEW), patterns.index(strict), f"{conf}: the new block must stand above the strict one")
+            body = bodies[self.NEW]
+            self.assertRegex(body, r"proxy_read_timeout\s+120s;", conf)
+            self.assertRegex(body, r"proxy_send_timeout\s+120s;", conf)
+
+            def rest(b):
+                return [l.strip() for l in b.splitlines() if "timeout" not in l]
+            self.assertEqual(rest(body), rest(bodies[strict]), f"{conf}: all but the timeouts equal to the strict block")
+            self.assertRegex(bodies[strict], r"proxy_read_timeout\s+30s;", conf)
+            self.assertRegex(bodies["/api/v1/auth/"], r"proxy_read_timeout\s+30s;", conf)
+            self.assertNotIn("proxy_send_timeout", bodies["/api/v1/auth/"], conf)
+            self.assertIsNone(re.match(self.NEW, "/api/v1/auth/org/import/template"), "the template stays at 30 s")
+
+
 if __name__ == "__main__":
     unittest.main()

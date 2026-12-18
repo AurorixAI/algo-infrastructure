@@ -77,6 +77,18 @@ class Limits(unittest.TestCase):
         for name, svc in services("docker-compose.staging.yml").items():
             self.assertNotIn("oom_score_adj", svc, name)
 
+    def test_the_reason_of_oom_score_adj_is_written_once_on_top_and_the_old_lines_keep_their_order(self):
+        text = (COMPOSE / "docker-compose.preview.yml").read_text(encoding="utf-8")
+        self.assertEqual(len(re.findall(r"(?m)^    oom_score_adj: 500$", text)), 14)               # the lines themselves carry no comment
+        self.assertEqual(len(re.findall(r"oom_score_adj", text.split("\nservices:\n", 1)[0])), 1)   # one comment, above the services
+        self.assertEqual(len(re.findall(r"#.*oom_score_adj|oom_score_adj.*#", text)), 1)
+        for name, svc in services("docker-compose.preview.yml").items():                          # the lines that stood before are not moved: the diff shows only what was added
+            keys = list(svc)
+            if name != "landing":
+                self.assertLess(keys.index("mem_limit"), keys.index("cpu_shares"), name)
+            if "memswap_limit" in svc:
+                self.assertEqual(keys.index("memswap_limit"), keys.index("mem_limit") + 1, name)
+
     def test_stage_services_keep_their_swap_equal_to_the_limit(self):
         for name, svc in services("docker-compose.preview.yml").items():
             if name in ("auth-service", "diagnostic-service", "exam-service", "content-service", "frontend"):

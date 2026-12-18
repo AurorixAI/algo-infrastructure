@@ -19,6 +19,8 @@
 #   its own internal-service-token auth on top. See nginx/conf.d/preview.conf.)
 # ==============================================================================
 
+# oom_score_adj: 500 (every service below): when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production (ALGO-68 B).
+
 x-logging: &default-logging
   driver: json-file
   options:
@@ -51,9 +53,9 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
-    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     mem_limit: 384m
-    oom_score_adj: 500  # R1 ops: when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production
+    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
+    oom_score_adj: 500
     networks:
       - algo-internal
 
@@ -75,9 +77,9 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
-    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     mem_limit: 256m
-    oom_score_adj: 500  # R1 ops: when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production
+    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
+    oom_score_adj: 500
     networks:
       - algo-internal
 
@@ -99,9 +101,9 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
-    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     mem_limit: 256m
-    oom_score_adj: 500  # R1 ops: when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production
+    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
+    oom_score_adj: 500
     networks:
       - algo-internal
 
@@ -123,9 +125,9 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
-    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     mem_limit: 256m
-    oom_score_adj: 500  # R1 ops: when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production
+    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
+    oom_score_adj: 500
     networks:
       - algo-internal
 
@@ -144,9 +146,9 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
-    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     mem_limit: 64m
-    oom_score_adj: 500  # R1 ops: when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production
+    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
+    oom_score_adj: 500
     networks:
       - algo-internal
 
@@ -163,9 +165,9 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
-    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     mem_limit: 64m
-    oom_score_adj: 500  # R1 ops: when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production
+    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
+    oom_score_adj: 500
     networks:
       - algo-internal
 
@@ -182,9 +184,9 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
-    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     mem_limit: 64m
-    oom_score_adj: 500  # R1 ops: when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production
+    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
+    oom_score_adj: 500
     networks:
       - algo-internal
 
@@ -201,9 +203,9 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
-    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     mem_limit: 64m
-    oom_score_adj: 500  # R1 ops: when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production
+    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
+    oom_score_adj: 500
     networks:
       - algo-internal
 
@@ -287,11 +289,11 @@ services:
       retries: 3
       start_period: 40s
     restart: unless-stopped
-    cpus: 2.0  # R1-B: two workers must not share one core (was 1.0, 768da1a); a ceiling for stage, builds on the server run outside it
-    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     mem_limit: 1536m
     memswap_limit: 1536m  # R1-A I5: = mem_limit: a container of stage may not push its memory to the swap shared with production
-    oom_score_adj: 500  # R1 ops: when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production
+    cpus: 2.0  # R1-B: two workers must not share one core (was 1.0, 768da1a); a ceiling for stage, builds on the server run outside it
+    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
+    oom_score_adj: 500
     networks:
       - algo-internal
       - algo-edge
@@ -353,11 +355,11 @@ services:
       retries: 3
       start_period: 20s
     restart: unless-stopped
-    cpus: 1.0  # R1-A I5: a ceiling for stage; builds on the server run outside it
-    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     mem_limit: 512m
     memswap_limit: 512m  # R1-A I5: = mem_limit: a container of stage may not push its memory to the swap shared with production
-    oom_score_adj: 500  # R1 ops: when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production
+    cpus: 1.0  # R1-A I5: a ceiling for stage; builds on the server run outside it
+    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
+    oom_score_adj: 500
     networks:
       - algo-internal
       - algo-edge
@@ -404,11 +406,11 @@ services:
       retries: 3
       start_period: 20s
     restart: unless-stopped
-    cpus: 1.5  # R1-A I5: a ceiling for stage; builds on the server run outside it
-    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     mem_limit: 1536m
     memswap_limit: 1536m  # R1-A I5: = mem_limit: a container of stage may not push its memory to the swap shared with production
-    oom_score_adj: 500  # R1 ops: when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production
+    cpus: 1.5  # R1-A I5: a ceiling for stage; builds on the server run outside it
+    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
+    oom_score_adj: 500
     networks:
       - algo-internal
       - algo-edge
@@ -456,11 +458,11 @@ services:
       retries: 3
       start_period: 20s
     restart: unless-stopped
-    cpus: 0.5  # R1-A I5: a ceiling for stage; builds on the server run outside it
-    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     mem_limit: 512m
     memswap_limit: 512m  # R1-A I5: = mem_limit: a container of stage may not push its memory to the swap shared with production
-    oom_score_adj: 500  # R1 ops: when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production
+    cpus: 0.5  # R1-A I5: a ceiling for stage; builds on the server run outside it
+    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
+    oom_score_adj: 500
     networks:
       - algo-internal
       - algo-edge
@@ -503,11 +505,11 @@ services:
       exam-service:
         condition: service_healthy
     restart: unless-stopped
-    cpus: 1.0  # R1-A I5: a ceiling for stage; builds on the server run outside it
-    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     mem_limit: 512m
     memswap_limit: 512m  # R1-A I5: = mem_limit: a container of stage may not push its memory to the swap shared with production
-    oom_score_adj: 500  # R1 ops: when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production
+    cpus: 1.0  # R1-A I5: a ceiling for stage; builds on the server run outside it
+    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
+    oom_score_adj: 500
     networks:
       - algo-internal
       - algo-edge
@@ -528,7 +530,7 @@ services:
     restart: unless-stopped
     cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     mem_limit: 128m
-    oom_score_adj: 500  # R1 ops: when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production
+    oom_score_adj: 500
     networks:
       - algo-internal
       - algo-edge

@@ -1,0 +1,984 @@
+#!/usr/bin/env python3
+"""ALGO watchman (ALGO-68): one file, Python 3 without third-party libraries, started by cron of the user `algo` every minute:
+
+    timeout -k 5 55 python3 algo_watch.py --target prod|stage
+
+Three layers: collect() gathers the facts (docker, curl, /proc, df, TLS) in parallel under one deadline; decide() is a PURE function
+(facts, previous state, time) -> (letter or nothing, new state) with no docker, no network and no clock inside; send_mail() is the only
+function that sends. The state is committed as «reported» only after a successful send (commit_sent). Everything of the watchman lives in
+~/algo-watch/ (state, log, lock). Root is not needed. Secrets (SMTP_*) are read from the env file of the target and never printed.
+Rules of the letters: READY1_OPS_SPEC.md, section A.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import copy
+import fcntl
+import hashlib
+import json
+import os
+import re
+import smtplib
+import ssl
+import subprocess
+import sys
+import syslog
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from email.mime.text import MIMEText
+from pathlib import Path
+
+TK = timezone(timedelta(hours=5))          # Tashkent: the server and the owner live in it; the rules never read the zone of the machine
+PREFIX = {"prod": "algo-staging-", "stage": "algo-preview-"}
+SERVICES = ["auth", "diagnostic", "exam", "content", "frontend"]
+DBS = ["auth-db", "diagnostic-db", "exam-db", "content-db"]
+REDIS = ["auth-redis", "diagnostic-redis", "exam-redis", "content-redis"]
+PORTS = {"auth": 8000, "diagnostic": 8002, "exam": 8003, "content": 8004}
+HOSTS = {"prod": {"app": "app.algolab.me", "home": "algolab.me", "console": "console.algolab.me"},
+         "stage": {"app": "stage.algolab.me", "home": "landing.stage.algolab.me", "console": "console.stage.algolab.me"}}
+SMTP_HOST, SMTP_PORT, SMTP_FROM = "smtp-relay.brevo.com", 587, "noreply@algolab.me"   # as in compose (auth-service); WATCH_SMTP_* override them
+ENV_FILE = {"prod": "~/algo/.env.staging", "stage": "~/algo/.env.preview"}
+BACKUP_ROOT = "~/backups/prod_nightly"
+BACKUP_DBS = ["content", "diagnostic", "exam", "auth"]
+RECONCILE_OK = ("clean", "findings", "rebaselined")
+
+MIN, HOUR, DAY = 60, 3600, 86400
+BAD_STREAK, BAD_WINDOW, BAD_COUNT = 2, 10 * MIN, 3     # a state is bad after 2 failures in a row OR 3 of the last 10 minutes
+GOOD_STREAK = 2
+REPEAT = {2: 3 * HOUR, 1: DAY}                          # a standing alarm is repeated every 3 hours, a warning every day
+EVENT_GAP = {"500": DAY}                                # an event key is told at most once per 3 hours (the 500 of a path - once a day)
+FLAP_FLIPS, FLAP_WINDOW, FLAP_SILENCE = 3, HOUR, HOUR
+LIMIT_HOUR, LIMIT_DAY = 10, 40
+GAP_SECONDS = 5 * MIN
+MORNING_HOUR, BACKUP_HOUR = 9, 5
+STUCK_LOCK_SECONDS = 3 * MIN
+
+# ─────────────────────────────────────────────── words (for the owner; the same «first» sentences stand in docs/engineering/RUNBOOK_INCIDENT.md) ──
+SVC = {  # container name without the prefix -> (name, what the centre sees)
+    "auth": ("Кабинет (вход, оплаты, зарплата)", "никто не может войти и работать в кабинете"),
+    "diagnostic": ("Диагностика", "ученики не могут пройти диагностику"),
+    "exam": ("Экзамены и печать", "экзамены и печать работ не открываются"),
+    "content": ("Банк задач", "задачи не загружаются в экзаменах и диагностике"),
+    "frontend": ("Экраны приложения", "страницы приложения не открываются"),
+    "nginx": ("Входная дверь сайта (nginx)", "весь сайт не открывается"),
+    "landing": ("Страница сайта (stage)", "посадочная страница stage не открывается"),
+}
+for _d in ("auth", "diagnostic", "exam", "content"):
+    SVC[_d + "-db"] = ("База данных «%s»" % _d, "сервис «%s» отвечает ошибками или не открывается, данные на диске целы" % _d)
+    SVC[_d + "-redis"] = ("Быстрая память «%s»" % _d, "сервис «%s» может работать медленно или отказывать" % _d)
+
+PAGES = {"login": "вход в приложение", "home": "сайт algolab.me", "console": "консоль"}
+# kind -> (title, what the centre sees, what to do first, row of the runbook). {n} = name of the service / page / path
+KINDS = {
+    "svc": ("{n} не работает", None, "Зайти на сервер и посмотреть, какие контейнеры упали (`docker ps -a`), затем журнал упавшего.", "svc"),
+    "restart": ("{n} перезапустился", "на секунды страницы могли не открываться", "Посмотреть журнал перед перезапуском: `docker logs --tail 80 <контейнер>`; частый перезапуск — как сбой сервиса.", "restart"),
+    "nodb": ("{n} не видит свою базу", "сервис отвечает ошибками, хотя сам жив", "Проверить контейнер базы (`docker ps`) и пулы соединений; после починки базы перезапустить сервис.", "nodb"),
+    "cabinet": ("Кабинет не отвечает снаружи (вход по адресу сайта)", "вход и все экраны кабинета не открываются", "Проверить 401 через nginx; после перезапуска кабинета — `nginx -s reload`.", "cabinet"),
+    "page": ("Не открывается {n}", "страница не открывается или открывается дольше 10 секунд", "С телефона открыть страницу; на сервере — `docker ps` и журнал nginx.", "page"),
+    "errors": ("Много ошибок сервера на сайте", "часть действий в кабинете заканчивается ошибкой", "Найти путь с ошибками в журнале nginx; если началось после выкладки — откат выпуска.", "errors"),
+    "500": ("Ошибка 500 на {n}", "одно действие в кабинете закончилось ошибкой сервера", "Найти ошибку в журнале сервиса по времени; поправить новым выпуском.", "500"),
+    "oom": ("Не хватило памяти: {n}", "процесс сервиса был убит и перезапущен, действие могло оборваться", "`docker stats --no-stream`, `docker inspect` (OOMKilled); временно поднять предел `docker update`, затем так же в compose.", "oom"),
+    "mem": ("Мало памяти на сервере", "при нехватке сервер начнёт убивать процессы, сначала stage", "`free -h`, `docker stats --no-stream`; найти контейнер-виновник.", "mem"),
+    "disk": ("Заканчивается место на диске", "при полном диске перестанут писаться база и копии", "`df -h /`, `docker system df`, затем `scripts/server_housekeeping.sh --dry-run`.", "disk"),
+    "backup": ("Ночная копия баз не в порядке", "если случится беда, восстановиться будет не из чего", "`tail /var/log/algo-backup.log`; ручной запуск копии и проверка сумм.", "backup"),
+    "reconcile": ("Ночная сверка денег не прошла", "ошибки в деньгах могут остаться незамеченными", "Посмотреть последние записи сверки в базе кабинета и журнал кабинета; запустить сверку без записи.", "reconcile"),
+    "mac": ("Копия баз на Mac давно не обновлялась", "копии вне сервера нет: если сломается сама машина, база пропадёт", "На Mac запустить `pull_prod_backups.sh` вручную и посмотреть `pull.log`.", "mac"),
+    "cert": ("Скоро кончается сертификат сайта", "через несколько дней браузеры перестанут пускать на сайт", "Проверить продление: `sudo certbot renew --dry-run`.", "cert"),
+    "logread": ("Журнал сайта не читается", "сторож не видит ошибки сайта (сам сайт может быть цел)", "Сравнить строку журнала nginx с форматами в `nginx/conf.d`; поправить разбор сторожа.", "logread"),
+    "docker": ("Сервер не отвечает на проверку", "возможно, сервер перегружен или docker завис", "Зайти на сервер, `uptime`, `docker ps`; если не отвечает — панель хостинга.", "docker"),
+    "gap": ("Сервер не работал", "в это время сайт не работал", "Проверить, что все контейнеры поднялись (`docker ps`), затем `nginx -s reload` и вход в приложение.", "gap"),
+    "reset": ("Сторож перезапущен с нуля", "для центра ничего не меняется", "Проверить `~/algo-watch/`: диск, права на запись.", "watch"),
+    "stuck": ("Сторож завис", "в это время сторож не проверяет сайт", "Посмотреть `~/algo-watch/watch.log`, `ps` процессов сторожа.", "watch"),
+}
+ROWS = sorted({v[3] for v in KINDS.values()})
+
+
+def kind_of(key):
+    return key.split(":", 1)[0]
+
+
+def name_of(key):
+    k, _, rest = key.partition(":")
+    if k in ("svc", "restart", "nodb", "oom"):
+        return SVC.get(rest, (rest, ""))[0] if rest != "machine" else "на машине"
+    if k == "page":
+        return PAGES.get(rest, rest)
+    return rest
+
+
+def info_for(key):
+    kind = kind_of(key)
+    title, sees, first, row = KINDS[kind]
+    rest = key.partition(":")[2]
+    if sees is None:
+        sees = SVC.get(rest, ("", "сервис не работает"))[1]
+    return title.format(n=name_of(key)), sees, first, row
+
+
+# ─────────────────────────────────────────────── containers ──
+def containers(target):
+    names = DBS + REDIS + SERVICES + (["nginx"] if target == "prod" else ["landing"])
+    return [PREFIX[target] + n for n in names]
+
+
+def short(container, target):
+    return container[len(PREFIX[target]):]
+
+
+# ─────────────────────────────────────────────── time ──
+def tk(ts):
+    return datetime.fromtimestamp(ts, TK)
+
+
+def hhmm(ts, now=None):
+    d = tk(ts)
+    if now is not None and d.date() != tk(now).date():
+        return d.strftime("%d.%m %H:%M")
+    return d.strftime("%H:%M")
+
+
+def dur(seconds):
+    m = max(0, int(seconds)) // 60
+    return "%d ч %02d мин" % (m // 60, m % 60) if m >= 60 else "%d мин" % m
+
+
+# ─────────────────────────────────────────────── nginx log ──
+MONTHS = {m: i + 1 for i, m in enumerate("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split())}
+_T = r"(?P<t>\d\d/[A-Z][a-z]{2}/\d{4}:\d\d:\d\d:\d\d [+-]\d{4})"
+_REQ = r'"(?P<m>[A-Z]+) (?P<uri>\S+) HTTP/[\d.]+"'
+RE_PROD = re.compile(r'^\S+ - \[' + _T + r'\] ' + _REQ + r' (?P<st>\d{3}) \d+ [\d.]+ "(?P<ua>[^"]*)"'
+                     r'(?: "[^"]*" "[^"]*" "(?P<ur>[^"]*)" \S+ \S+)?$')        # prod_safe (with and without the tail), landing_prod_safe
+RE_MAIN = re.compile(r'^\S+ - \S+ \[' + _T + r'\] ' + _REQ + r' (?P<st>\d{3}) \d+ "[^"]*" "(?P<ua>[^"]*)" "[^"]*" req_id=\S*$')   # main of port 80
+RE_ERRLOG = re.compile(r"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d \[")                 # nginx's own error log line: known, not a request
+
+
+def _local_epoch(t):
+    d, mon, rest = t.split("/", 2)
+    y, hh, mm, rest = rest.split(":", 3)
+    ss, zone = rest.split(" ")
+    off = (int(zone[1:3]) * 3600 + int(zone[3:5]) * 60) * (1 if zone[0] == "+" else -1)
+    return int(datetime(int(y), MONTHS[mon], int(d), int(hh), int(mm), int(ss), tzinfo=timezone.utc).timestamp()) - off
+
+
+def _iso_epoch(t):
+    m = re.match(r"^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)([+-])(\d\d):?(\d\d)$", t)
+    off = (int(m.group(8)) * 3600 + int(m.group(9)) * 60) * (1 if m.group(7) == "+" else -1)
+    return int(datetime(*(int(m.group(i)) for i in range(1, 7)), tzinfo=timezone.utc).timestamp()) - off
+
+
+def parse_line(line):
+    """-> dict(family 'prod'|'stage', ts, status, path, own (nginx answered itself: upstream '-'), ua) | 'skip' (a known line that is no request) | None (unknown)."""
+    line = line.rstrip("\r\n")
+    if not line.strip() or RE_ERRLOG.match(line):
+        return "skip"
+    try:
+        if line.startswith("{"):
+            j = json.loads(line)
+            uri = j["uri"]
+            return {"family": "stage", "ts": _iso_epoch(j["time"]), "status": int(j["status"]), "path": uri.split("?", 1)[0],
+                    "own": str(j.get("upstream_response_time", "")) == "-", "ua": ""}
+        m = RE_PROD.match(line)
+        if m:
+            ur = m.group("ur")
+            return {"family": "prod", "ts": _local_epoch(m.group("t")), "status": int(m.group("st")), "path": m.group("uri").split("?", 1)[0],
+                    "own": ur == "-", "ua": m.group("ua")}
+        m = RE_MAIN.match(line)
+        if m:
+            return {"family": "prod", "ts": _local_epoch(m.group("t")), "status": int(m.group("st")), "path": m.group("uri").split("?", 1)[0],
+                    "own": False, "ua": m.group("ua")}
+    except (ValueError, KeyError, TypeError):
+        return None
+    return None
+
+
+def norm_path(p):
+    p = re.sub(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", "ID", p)
+    p = re.sub(r"(?<=/)[0-9a-fA-F]{16,}(?=/|$)", "ID", p)
+    return re.sub(r"(?<=/)\d+(?=/|$)", "N", p)
+
+
+def parse_log(text, target, now):
+    """-> (minutes {minute_start: {'api': n, 'e5': n, 'e500': {path: n}}}, unknown_share, lines). Requests of the watchman itself are not counted;
+    the 503 that nginx answered itself (a refusal by rate, upstream '-') is not a failure."""
+    family = "prod" if target == "prod" else "stage"
+    minutes, lines, unknown = {}, 0, 0
+    for line in text.splitlines():
+        p = parse_line(line)
+        if p == "skip":
+            continue
+        lines += 1
+        if p is None:
+            unknown += 1
+            continue
+        if p["family"] != family or "algo-watch" in p["ua"] or not p["path"].startswith("/api/"):
+            continue
+        b = minutes.setdefault(p["ts"] // 60 * 60, {"api": 0, "e5": 0, "e500": {}})
+        b["api"] += 1
+        if 500 <= p["status"] <= 599 and not (p["status"] == 503 and p["own"]):
+            b["e5"] += 1
+        if p["status"] == 500:
+            k = norm_path(p["path"])
+            b["e500"][k] = b["e500"].get(k, 0) + 1
+    return minutes, (unknown / lines if lines else 0.0), lines
+
+
+def judge_errors(minutes, now):
+    """5 complete minutes before the current one: 5xx >= 5, >= 5 % of the requests to /api/, in >= 2 different minutes -> (2, text) else (0, '')."""
+    end = now // 60 * 60
+    window = [minutes[m] for m in minutes if end - 5 * MIN <= m < end]
+    api, e5 = sum(b["api"] for b in window), sum(b["e5"] for b in window)
+    spread = sum(1 for b in window if b["e5"] > 0)
+    if e5 >= 5 and api and e5 * 20 >= api and spread >= 2:
+        return 2, "ошибок сервера (5xx) %d из %d запросов к /api/ за 5 минут" % (e5, api)
+    return 0, ""
+
+
+# ─────────────────────────────────────────────── judging of single facts (pure) ──
+def judge_backup(info):
+    """info: {'today': bool, 'part': bool, 'files': {db: size}, 'prev': {db: size}|None, 'sums': 'ok'|'bad'|'none'} -> (level, text) | None (a copy is still running)."""
+    if info.get("part"):
+        return None
+    if not info.get("today"):
+        return 2, "нет папки ночной копии за сегодня"
+    missing = [d for d in BACKUP_DBS if info["files"].get(d, 0) <= 0]
+    if missing:
+        return 2, "нет файла копии: " + ", ".join(missing)
+    if info.get("sums") != "ok":
+        return 2, "контрольные суммы копии не сошлись" if info.get("sums") == "bad" else "нет файла контрольных сумм копии"
+    prev = info.get("prev") or {}
+    small = [d for d in BACKUP_DBS if prev.get(d) and info["files"][d] * 2 < prev[d]]
+    if small:
+        return 1, "файл копии меньше половины вчерашнего: " + ", ".join(small)
+    return 0, "последняя копия в порядке"
+
+
+def judge_reconcile(row, now):
+    """row: None | {'started': epoch, 'finished': epoch|0, 'status': str} -> (level, text)."""
+    if not row:
+        return 2, "в таблице сверки денег нет записей"
+    if now - row["started"] > 26 * HOUR:
+        return 2, "последняя сверка денег была %s назад" % dur(now - row["started"])
+    if not row["finished"]:
+        return 2, "последняя сверка денег не закончена"
+    if row["status"] not in RECONCILE_OK:
+        return 2, "последняя сверка денег закончилась со статусом «%s»" % row["status"]
+    return 0, "сверка денег прошла: %s" % row["status"]
+
+
+def judge_mac(mark_ts, born, now):
+    base = mark_ts or born or now
+    if now - base > 3 * DAY:
+        return 1, ("отметка копии на Mac старше 3 суток (%s)" % hhmm(base, now)) if mark_ts else "отметки копии на Mac нет с установки сторожа"
+    return 0, "копия на Mac свежая"
+
+
+def metric_level(kind, value, prev):
+    """Thresholds with a margin so that a value sitting on the edge does not flip: disk 80/90 up, 77/87 down; memory the same."""
+    if kind == "disk":
+        pct = value
+        return 2 if pct >= 90 or (prev == 2 and pct >= 87) else 1 if pct >= 80 or (prev >= 1 and pct >= 77) else 0
+    if kind == "cert":
+        return 2 if value < 5 or (prev == 2 and value < 6) else 1 if value < 14 or (prev >= 1 and value < 15) else 0
+    if kind == "mem":
+        avail, swap = value
+        return 1 if avail < 600 or swap > 75 or (prev >= 1 and (avail < 700 or swap > 72)) else 0
+    raise KeyError(kind)
+
+
+# ─────────────────────────────────────────────── the decision (pure) ──
+def new_state(now):
+    return {"v": 1, "born": now, "last_run": None, "keys": {}, "counters": {}, "events": {}, "sent": [], "mute_until": 0, "morning_day": "",
+            "wm": 0, "day500": [], "incidents": [], "cache": {}}
+
+
+def _observe(st, key, level, detail, now):
+    k = st["keys"].setdefault(key, {"hist": [], "actual": 0, "since": None, "reported": 0, "rsince": None, "last_mail": 0, "flips": [], "flap_until": 0,
+                                    "detail": "", "restored": None})
+    hist = [e for e in k["hist"] if now - BAD_WINDOW < e[0] <= now]
+    hist.append([now, level])
+    k["hist"] = hist
+    if level > 0 or not k["detail"]:
+        k["detail"] = detail
+    fails = [e for e in hist if e[1] > 0]
+    last2 = hist[-BAD_STREAK:]
+    lvl = 0
+    if len(last2) == BAD_STREAK and all(e[1] > 0 for e in last2):
+        lvl = min(e[1] for e in last2)
+    if len(fails) >= BAD_COUNT:
+        lvl = max(lvl, sorted(e[1] for e in fails)[-BAD_COUNT])
+    old = k["actual"]
+    if lvl > 0:
+        new = lvl
+    elif len(hist) >= GOOD_STREAK and all(e[1] == 0 for e in hist[-GOOD_STREAK:]):
+        new = 0                                           # the rule of 3 of 10 does not fire (lvl == 0), the last two are good
+    else:
+        new = old
+    if (old > 0) != (new > 0):
+        k["flips"].append(now)
+    if new > 0 and old == 0:
+        start = None                                      # the start of the failing run at the end of the window (or the first failure of the 3 of 10)
+        if len(last2) == BAD_STREAK and all(e[1] > 0 for e in last2):
+            for e in reversed(hist):
+                if e[1] == 0:
+                    break
+                start = e[0]
+        k["since"] = start if start is not None else fails[0][0]
+        st["incidents"].append([now, key])
+    if new == 0 and old > 0:
+        run = now
+        for e in reversed(hist):
+            if e[1] != 0:
+                break
+            run = e[0]
+        k["restored"] = run
+    k["actual"] = new
+
+
+def _event(st, key, ident, value, now, text):
+    prev = st["counters"].get(key)
+    st["counters"][key] = [ident, value]
+    if prev is None or prev[0] != ident or value < prev[1]:
+        return                                            # a new container / a counter that went back: a new starting point, not an event
+    if value > prev[1]:
+        _push_event(st, key, now, value - prev[1], "счётчик вырос с %d до %d" % (prev[1], value))
+
+
+def _push_event(st, key, now, n, text):
+    e = st["events"].setdefault(key, {"pending": [], "last_sent": 0})
+    e["pending"].append([now, n, text])
+
+
+def decide(facts, state, now):
+    """(facts, previous state, time) -> (mail | None, new state). The state keeps «reported» unchanged: commit_sent() moves it after a successful send."""
+    st = copy.deepcopy(state) if state else new_state(now)
+    for k in ("wm", "day500", "incidents", "cache", "sent", "counters", "events", "mute_until", "morning_day"):
+        st.setdefault(k, new_state(now)[k])
+    last = st.get("last_run")
+    if last is not None and now < last:                   # the clock went back: a silent new starting point
+        for k in st["keys"].values():
+            k["hist"] = [e for e in k["hist"] if e[0] <= now]
+            k["flips"] = [t for t in k["flips"] if t <= now]
+        st["sent"] = [t for t in st["sent"] if t <= now]
+        st["wm"] = min(st["wm"], now)
+    elif last is not None and now - last > GAP_SECONDS:
+        _push_event(st, "gap", now, 1, "с %s до %s" % (hhmm(last, now), hhmm(now, now)))
+    st["last_run"] = now
+    if facts.get("watch_reset"):
+        _push_event(st, "reset", now, 1, "состояние сторожа было повреждено")
+    if "cache" in facts:
+        st["cache"] = facts["cache"]
+
+    for key, (level, detail) in facts.get("levels", {}).items():
+        _observe(st, key, level, detail, now)
+    for kind, value_detail in facts.get("metrics", {}).items():
+        value, detail = value_detail
+        prev = st["keys"].get(kind, {}).get("actual", 0)
+        _observe(st, kind, metric_level(kind, value, prev), detail, now)
+    if "minutes" in facts:
+        minutes = facts["minutes"]
+        level, text = judge_errors(minutes, now)
+        _observe(st, "errors", level, text, now)
+        end = now // 60 * 60
+        for m in sorted(minutes):                         # complete minutes not counted yet: the 500 of a day and the events «a 500 on a path»
+            if st["wm"] < m < end:
+                for path, n in minutes[m]["e500"].items():
+                    st["day500"].append([m, path, n])
+                    _push_event(st, "500:" + path, now, n, "")
+        st["wm"] = max(st["wm"], max([m for m in minutes if m < end] or [st["wm"]]))
+    st["day500"] = [e for e in st["day500"] if now - e[0] <= DAY]
+    st["incidents"] = [e for e in st["incidents"] if now - e[0] <= DAY]
+    for key, (ident, value) in facts.get("counters", {}).items():
+        _event(st, key, ident, value, now, "")
+
+    items = []
+    for key, k in sorted(st["keys"].items()):
+        k["flips"] = [t for t in k["flips"] if now - t < FLAP_WINDOW]
+        if now < k["flap_until"]:
+            continue
+        a, r = k["actual"], k["reported"]
+        if len(k["flips"]) >= FLAP_FLIPS and a != r:
+            items.append({"type": "flap", "key": key, "level": a, "since": k["since"], "detail": k["detail"]})
+        elif a > r:
+            items.append({"type": "down" if r == 0 else "escalate", "key": key, "level": a, "since": k["since"], "detail": k["detail"]})
+        elif a == 0 and r > 0:
+            items.append({"type": "up", "key": key, "level": 0, "since": k["rsince"], "until": k["restored"] or now, "detail": k["detail"]})
+        elif a > 0 and r > 0 and now - k["last_mail"] >= REPEAT[r]:
+            items.append({"type": "repeat", "key": key, "level": a, "since": k["since"], "detail": k["detail"]})
+    for key, e in sorted(st["events"].items()):
+        if e["pending"] and now - e["last_sent"] >= EVENT_GAP.get(kind_of(key), 3 * HOUR):
+            items.append({"type": "event", "key": key, "level": 1, "count": sum(p[1] for p in e["pending"]), "detail": e["pending"][-1][2],
+                          "n_items": len(e["pending"])})
+
+    today = tk(now).strftime("%Y-%m-%d")
+    morning = tk(now).hour >= MORNING_HOUR and st["morning_day"] != today and "morning" in facts
+    st["sent"] = [t for t in st["sent"] if now - t < DAY]
+    mail = None
+    if morning:
+        subject, body = render_morning(facts["morning"], st, items, now, facts.get("target", "prod"))
+        mail = {"kind": "morning", "subject": subject, "body": body, "items": items, "day": today}
+    elif items and now >= st["mute_until"]:
+        if sum(1 for t in st["sent"] if now - t < HOUR) < LIMIT_HOUR and len(st["sent"]) < LIMIT_DAY:
+            subject, body = render_alert(items, st, now, facts.get("target", "prod"))
+            mail = {"kind": "alert", "subject": subject, "body": body, "items": items}
+    return mail, st
+
+
+def commit_sent(state, mail, now):
+    """After a SUCCESSFUL send: «reported» takes what the letter told; events drop the told repeats; the limit counter takes the letter."""
+    st = copy.deepcopy(state)
+    for it in mail["items"]:
+        key, t = it["key"], it["type"]
+        if t == "event":
+            e = st["events"][key]
+            e["pending"], e["last_sent"] = [], now
+            continue
+        k = st["keys"][key]
+        k["last_mail"] = now
+        if t in ("down", "escalate"):
+            k["reported"], k["rsince"] = it["level"], it["since"]
+        elif t == "up":
+            k["reported"], k["rsince"] = 0, None
+        elif t == "flap":
+            k["reported"], k["rsince"], k["flap_until"], k["flips"] = it["level"], it["since"], now + FLAP_SILENCE, []
+    if mail["kind"] == "morning":
+        st["morning_day"] = mail["day"]
+    st["sent"].append(now)
+    return st
+
+
+# ─────────────────────────────────────────────── words of the letters (pure) ──
+def _item_text(it, now):
+    key, t = it["key"], it["type"]
+    title, sees, first, row = info_for(key)
+    n = it.get("count", 1)
+    if key == "gap":
+        title = "Сервер не работал " + it["detail"]
+    if t == "event":
+        head = title if n <= 1 else "%s (%d раз)" % (title, n)
+    elif t == "up":
+        head = "Восстановлено: %s — не работало с %s до %s (%s)" % (title, hhmm(it["since"], now), hhmm(it["until"], now), dur(it["until"] - it["since"]))
+    elif t == "flap":
+        head = "%s: то работает, то нет — молчим по этому пункту час" % title
+    elif t == "repeat":
+        head = "Всё ещё: %s — с %s" % (title, hhmm(it["since"], now))
+    else:
+        head = "%s — с %s" % (title, hhmm(it["since"], now))
+        if t == "down" and it["level"] == 1:
+            head = "Предупреждение: " + head
+    lines = [head]
+    if t != "up":
+        lines.append("  Что увидит центр: " + sees)
+        lines.append("  Что сделать первым: %s (инструкция, строка «%s»)" % (first, row))
+    if it.get("detail"):
+        lines.append("  Техническое имя: %s — %s" % (key, it["detail"]))
+    else:
+        lines.append("  Техническое имя: %s" % key)
+    return head, "\n".join(lines)
+
+
+def render_alert(items, st, now, target):
+    order = sorted(items, key=lambda i: (i["type"] in ("up", "event"), -i["level"], i["key"]))
+    head = _item_text(order[0], now)[0]
+    prefix = "[stage] " if target == "stage" else "[ALGO] "
+    subject = prefix + head + (" (и ещё %d)" % (len(order) - 1) if len(order) > 1 else "")
+    body = "\n\n".join(_item_text(i, now)[1] for i in order)
+    return subject, "%s\n\n— сторож ALGO (%s), %s по Ташкенту" % (body, target, hhmm(now))
+
+
+def render_morning(info, st, items, now, target):
+    bad = [(k, v) for k, v in sorted(st["keys"].items()) if v["actual"] > 0]
+    alarm = [k for k, v in bad if v["actual"] == 2]
+    prefix = "[stage] " if target == "stage" else "[ALGO] "
+    if alarm:
+        head = "Не работает: " + "; ".join(info_for(k)[0] for k in alarm)
+    elif bad:
+        head = "Всё работает, есть предупреждения: " + "; ".join(info_for(k)[0] for k, _ in bad)
+    else:
+        head = "Всё работает"
+    lines = ["Утреннее письмо, %s по Ташкенту." % hhmm(now), ""]
+    for label in ("backup", "mac", "reconcile", "disk", "mem", "unsent"):
+        if label in info:
+            lines.append("%s: %s" % ({"backup": "Последняя ночная копия", "mac": "Копия на Mac", "reconcile": "Ночная сверка денег", "disk": "Диск",
+                                      "mem": "Память", "unsent": "Неотправленные письма кабинета за сутки"}[label], info[label]))
+    inc = st["incidents"]
+    lines.append("Сбоев за сутки: %d%s" % (len(inc), (" (" + ", ".join(sorted({info_for(k)[0] for _, k in inc})) + ")") if inc else ""))
+    d5 = {}
+    for _, p, n in st["day500"]:
+        d5[p] = d5.get(p, 0) + n
+    lines.append("Ошибок 500 за сутки: %d%s" % (sum(d5.values()), (" — " + "; ".join("%s: %d" % (p, n) for p, n in sorted(d5.items()))) if d5 else ""))
+    if bad:
+        lines.append("")
+        lines.append("Сейчас не в порядке:")
+        for k, v in bad:
+            lines.append("  - %s — с %s (%s)" % (info_for(k)[0], hhmm(v["since"], now), v["detail"]))
+    if items:
+        lines.append("")
+        lines.append("Что изменилось за последнюю минуту:")
+        lines.extend(_item_text(i, now)[1] for i in items)
+    lines.append("")
+    lines.append("Не пришло это письмо к 10:00 — лежит сама машина или почта: смотреть панель хостинга (инструкция, строка «docker»).")
+    return prefix + head, "\n".join(lines)
+
+
+# ─────────────────────────────────────────────── state, env, mail ──
+def load_env(path):
+    """KEY=value lines of a docker env file: `export`, spaces around the sign, single or double quotes, comments. Values are never printed."""
+    out = {}
+    try:
+        text = Path(path).expanduser().read_text(encoding="utf-8")
+    except OSError:
+        return out
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        key, _, val = line.partition("=")
+        key, val = key.strip(), val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+            val = val[1:-1]
+        else:
+            val = re.split(r"\s+#", val, 1)[0].strip()
+        out[key] = val
+    return out
+
+
+def mail_config(env_file, environ):
+    env = load_env(env_file)
+    return {"host": environ.get("WATCH_SMTP_HOST", SMTP_HOST), "port": int(environ.get("WATCH_SMTP_PORT", SMTP_PORT)),
+            "from": environ.get("WATCH_SMTP_FROM", SMTP_FROM), "user": env.get("SMTP_USER", ""), "password": env.get("SMTP_PASSWORD", ""),
+            "to": env.get("WATCH_EMAIL") or env.get("ADMIN_NOTIFICATION_EMAIL") or ""}
+
+
+def encode_subject(subject):
+    """RFC 2047 words of <= 36 bytes with every space INSIDE a word (the encoder of Python 3.9 drops the space between two words)."""
+    if subject.isascii():
+        return subject
+    words, cur = [], b""
+    for ch in subject:
+        c = ch.encode("utf-8")
+        if len(cur) + len(c) > 36:
+            words.append(cur)
+            cur = b""
+        cur += c
+    words.append(cur)
+    return " ".join("=?utf-8?b?%s?=" % base64.b64encode(w).decode() for w in words)
+
+
+def send_mail(cfg, subject, body):
+    """The only place that sends. STARTTLS on every host except the loopback (the test receiver); raises on failure."""
+    msg = MIMEText(body, "plain", "utf-8")                # compat32 keeps the words of the subject as they are
+    msg["From"], msg["To"], msg["Subject"] = cfg["from"], cfg["to"], encode_subject(subject)
+    with smtplib.SMTP(cfg["host"], cfg["port"], timeout=20) as s:
+        if cfg["host"] not in ("127.0.0.1", "localhost", "::1"):
+            s.starttls(context=ssl.create_default_context())
+        if cfg["user"] and cfg["password"]:
+            s.login(cfg["user"], cfg["password"])
+        s.send_message(msg)
+
+
+def state_paths(home, target):
+    name = "state.json" if target == "prod" else "state-%s.json" % target
+    return Path(home) / name, Path("/dev/shm") / ("algo-watch-%s-%s" % (os.getuid(), name))
+
+
+def load_state(paths):
+    """-> (state | None, corrupt). The newer of the main file and the spare in /dev/shm wins."""
+    best, corrupt = None, False
+    for p in paths:
+        try:
+            raw = p.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        try:
+            s = json.loads(raw)
+            if not isinstance(s, dict) or s.get("v") != 1 or not isinstance(s.get("keys"), dict):
+                raise ValueError
+        except ValueError:
+            corrupt = True
+            continue
+        if best is None or (s.get("last_run") or 0) > (best.get("last_run") or 0):
+            best = s
+    return best, (corrupt and best is None)
+
+
+def save_state(paths, st):
+    """Temporary file + rename; the spare in /dev/shm if the disk is full; False if nowhere (then no letters)."""
+    data = json.dumps(st, ensure_ascii=False)
+    for p in paths:
+        try:
+            tmp = p.with_name(p.name + ".tmp")
+            tmp.write_text(data, encoding="utf-8")
+            os.replace(tmp, p)
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def log(home, text):
+    """Own log with own rotation (1 MB, two files); a kind of error only, never a value."""
+    try:
+        p = Path(home) / "watch.log"
+        if p.exists() and p.stat().st_size > 1_000_000:
+            os.replace(p, Path(home) / "watch.log.1")
+        with p.open("a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (tk(time.time()).strftime("%F %T"), text))
+    except OSError:
+        pass
+
+
+# ─────────────────────────────────────────────── collecting the facts (impure) ──
+def run(cmd, timeout, text=None):
+    r = subprocess.run(cmd, input=text if text is not None else "", stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, universal_newlines=True,
+                       errors="replace")
+    return r.returncode, r.stdout, r.stderr
+
+
+def parallel(tasks, deadline):
+    """tasks: {name: fn() -> dict}; daemon threads; whatever is not ready at the deadline is dropped (its keys simply stay unobserved)."""
+    results, threads = {}, []
+
+    def work(name, fn):
+        try:
+            results[name] = fn()
+        except Exception as exc:                          # one broken check must not stop the others
+            results[name] = {"error": type(exc).__name__}
+    for name, fn in tasks.items():
+        t = threading.Thread(target=work, args=(name, fn), daemon=True)
+        t.start()
+        threads.append(t)
+    end = time.time() + deadline
+    for t in threads:
+        t.join(max(0.0, end - time.time()))
+    return dict(results)
+
+
+def read_oom(cid, roots=("/sys/fs/cgroup/system.slice/docker-%s.scope", "/sys/fs/cgroup/docker/%s")):
+    for r in roots:
+        try:
+            for line in Path((r % cid) + "/memory.events").read_text().splitlines():
+                if line.startswith("oom_kill "):
+                    return int(line.split()[1])
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def read_vmstat_oom(path="/proc/vmstat"):
+    try:
+        for line in Path(path).read_text().splitlines():
+            if line.startswith("oom_kill "):
+                return int(line.split()[1])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def collect(target, st, now, env_file):
+    pre = PREFIX[target]
+    names = containers(target)
+    levels, counters, metrics = {}, {}, {}
+    hosts = HOSTS[target]
+    UA = "algo-watch/1"
+
+    def inspect():
+        fmt = "{{.Name}}|{{.Id}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}|{{.RestartCount}}"
+        try:
+            rc, out, err = run(["docker", "inspect", "-f", fmt] + names, 12)
+        except (subprocess.TimeoutExpired, OSError):
+            return {"levels": {"docker": (2, "docker не ответил за 12 секунд")}}
+        rows = {}
+        for line in out.splitlines():
+            p = line.strip().split("|")
+            if len(p) == 5:
+                rows[p[0].lstrip("/")] = p
+        if not rows and rc != 0:
+            return {"levels": {"docker": (2, "docker не отвечает на запросы")}}
+        lv, ct = {"docker": (0, "docker отвечает")}, {}
+        for n in names:
+            s = short(n, target)
+            if n not in rows:
+                lv["svc:" + s] = (2, "контейнера %s нет" % n)
+                continue
+            _, cid, status, health, restarts = rows[n]
+            lv["svc:" + s] = (2, "%s: статус %s%s" % (n, status, ", " + health if health else "")) if status != "running" or health == "unhealthy" else (0, "%s работает" % n)
+            ct["restart:" + s] = (cid, int(restarts))
+            oom = read_oom(cid)
+            if oom is not None:
+                ct["oom:" + s] = (cid, oom)
+        vm = read_vmstat_oom()
+        if vm is not None and not any(k.startswith("oom:") for k in ct):
+            ct["oom:machine"] = ("host", vm)
+        return {"levels": lv, "counters": ct, "running": [n for n in names if n in rows and rows[n][2] == "running"]}
+
+    def nodb(running):
+        out = {}
+        for s in SERVICES[:4]:
+            c = pre + s
+            if c not in running:
+                continue
+            path = "/api/v1/health" if s == "content" else "/health/ready" if s == "auth" else "/health"
+            try:
+                rc, body, _ = run(["docker", "exec", c, "curl", "-s", "--max-time", "5", "-w", "\n%{http_code}", "http://localhost:%d%s" % (PORTS[s], path)], 10)
+            except (subprocess.TimeoutExpired, OSError):
+                out["nodb:" + s] = (2, "проверка базы не ответила в срок")
+                continue
+            text, _, code = body.rstrip().rpartition("\n")
+            if s == "content":
+                try:
+                    ok = json.loads(text).get("status") == "ok"
+                except ValueError:
+                    ok = False
+                out["nodb:" + s] = (0, "база отвечает") if ok else (2, "ручка здоровья: статус не ok")
+            else:
+                out["nodb:" + s] = (0, "база отвечает") if code.strip() == "200" else (2, "%s вернул %s" % (path, code.strip() or "ничего"))
+        return {"levels": out}
+
+    def curl(url):
+        rc, out, _ = run(["curl", "-s", "-o", "/dev/null", "-A", UA, "--max-time", "10", "-w", "%{http_code} %{time_total}", url], 13)
+        code, _, secs = out.partition(" ")
+        return code.strip(), float(secs or 0)
+
+    def external():
+        out = {}
+        try:
+            code, _ = curl("https://%s/api/v1/auth/me" % hosts["app"])
+            out["cabinet"] = (0, "без куки отвечает 401") if code == "401" else (2, "GET /api/v1/auth/me без куки вернул %s вместо 401" % (code or "ничего"))
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            out["cabinet"] = (2, "адрес кабинета не ответил за 10 секунд")
+        for page, path in (("login", "/login"), ("home", "/"), ("console", "/")):
+            url = "https://%s%s" % (hosts["app" if page == "login" else page], path)
+            try:
+                code, secs = curl(url)
+                out["page:" + page] = (0, "открывается") if code == "200" and secs <= 10 else (2, "%s: код %s, %.1f с" % (url, code or "-", secs))
+            except (subprocess.TimeoutExpired, OSError, ValueError):
+                out["page:" + page] = (2, "%s не ответил за 10 секунд" % url)
+        return {"levels": out}
+
+    def logs():
+        try:
+            rc, out, err = run(["docker", "logs", "--since", "5m", "--tail", "20000", pre + "nginx"], 15)
+        except (subprocess.TimeoutExpired, OSError):
+            return {}
+        minutes, unknown, lines = parse_log(out + "\n" + err, target, now)
+        res = {"minutes": minutes}
+        res["levels"] = {"logread": (1, "не разобрано %d%% строк журнала nginx" % round(unknown * 100)) if lines >= 10 and unknown > 0.2 else (0, "журнал читается")}
+        return res
+
+    def system():
+        out = {}
+        try:                                              # df: the highest of the space and the inodes of the root disk
+            used = [int(run(["df", flag, "/"], 8)[1].strip().splitlines()[-1].split()[4].rstrip("%")) for flag in ("-P", "-Pi")]
+            out["disk"] = (max(used), "место занято на %d%%, inode на %d%%" % tuple(used))
+        except (subprocess.TimeoutExpired, OSError, IndexError, ValueError):
+            pass
+        try:                                              # free -m: «Mem: total used free shared buff/cache available», «Swap: total used free»
+            rows = {l.split(":")[0]: l.split(":")[1].split() for l in run(["free", "-m"], 8)[1].splitlines() if ":" in l}
+            avail, swap_total, swap_used = int(rows["Mem"][5]), int(rows["Swap"][0]), int(rows["Swap"][1])
+            swap = swap_used * 100 // swap_total if swap_total else 0
+            out["mem"] = ((avail, swap), "доступно %d МБ, swap занят на %d%%" % (avail, swap))
+        except (subprocess.TimeoutExpired, OSError, IndexError, KeyError, ValueError):
+            pass
+        if target == "prod":
+            try:
+                _, pem, _ = run(["openssl", "s_client", "-connect", hosts["app"] + ":443", "-servername", hosts["app"]], 15)
+                _, end, _ = run(["openssl", "x509", "-noout", "-enddate"], 5, pem)
+                left = (ssl.cert_time_to_seconds(end.strip().split("=", 1)[1]) - now) // DAY
+                out["cert"] = (int(left), "до конца сертификата %d дн." % left)
+            except (subprocess.TimeoutExpired, OSError, IndexError, ValueError):
+                pass
+        return {"metrics": out}
+
+    def backup():
+        root = Path(BACKUP_ROOT).expanduser()
+        d = tk(now)
+        today = d.strftime("%Y%m%d")
+        folder = root / today
+        info = {"today": folder.is_dir(), "part": any(root.glob("*/*.part")), "files": {}, "prev": None, "sums": "none"}
+        cache = dict(st.get("cache", {}))
+        sums_cache = {k: v for k, v in cache.get("sums", {}).items() if k >= (d - timedelta(days=3)).strftime("%Y%m%d")}
+        if info["today"]:
+            info["files"] = {db: (folder / ("algo-staging-%s-db.dump" % db)).stat().st_size if (folder / ("algo-staging-%s-db.dump" % db)).is_file() else 0
+                             for db in BACKUP_DBS}
+            if today not in sums_cache and not info["part"]:
+                sums_cache[today] = _check_sums(folder)
+            info["sums"] = sums_cache.get(today, "none")
+        prev = sorted(p for p in root.glob("20*") if p.name < today and p.is_dir()) if root.is_dir() else []
+        if prev:
+            info["prev"] = {db: (prev[-1] / ("algo-staging-%s-db.dump" % db)).stat().st_size if (prev[-1] / ("algo-staging-%s-db.dump" % db)).is_file() else 0
+                            for db in BACKUP_DBS}
+        cache["sums"] = sums_cache
+        last = max([p for p in root.glob("20*") if p.is_dir()], default=None, key=lambda p: p.name) if root.is_dir() else None
+        last_info = "нет копий"
+        if last is not None:
+            size = sum(f.stat().st_size for f in last.glob("*.dump"))
+            last_info = "%s, %d МБ" % (hhmm(last.stat().st_mtime, now) + " " + last.name, size // 1048576)
+        return {"backup": info, "cache": cache, "last_backup": last_info}
+
+    def reconcile():
+        q = ("select extract(epoch from started_at at time zone 'UTC')::bigint, coalesce(extract(epoch from finished_at at time zone 'UTC')::bigint, 0), status "
+             "from money_reconcile_runs order by started_at desc limit 1")
+        try:
+            rc, out, _ = run(["docker", "exec", pre + "auth-db", "psql", "-U", "algo", "-d", "algo_auth", "-At", "-F", "|", "-c", q], 15)
+        except (subprocess.TimeoutExpired, OSError):
+            return {}
+        if rc != 0:
+            return {}
+        line = out.strip().splitlines()[0] if out.strip() else ""
+        p = line.split("|")
+        return {"reconcile": {"started": int(p[0]), "finished": int(p[1]), "status": p[2]} if len(p) == 3 else None}
+
+    def unsent():
+        try:
+            rc, out, err = run(["docker", "logs", "--since", "24h", "--tail", "200000", pre + "auth"], 20)
+        except (subprocess.TimeoutExpired, OSError):
+            return {}
+        n = sum(1 for l in (out + err).splitlines() if re.search(r"letter (was not queued|failed)|a letter failed|daily budget of", l))
+        return {"unsent": n}
+
+    started = time.time()
+    results = parallel({"inspect": inspect, "external": external, "logs": logs, "system": system}, 35)
+    ins = results.get("inspect", {})
+    facts = {"target": target, "levels": {}, "counters": {}, "metrics": {}}
+    for name in ("inspect", "external", "logs", "system"):
+        r = results.get(name, {})
+        facts["levels"].update(r.get("levels", {}))
+        facts["counters"].update(r.get("counters", {}))
+        facts["metrics"].update(r.get("metrics", {}))
+        if "minutes" in r:
+            facts["minutes"] = r["minutes"]
+    day_ts = tk(now)
+    second = {}
+    if ins.get("running"):
+        second["nodb"] = lambda: nodb(ins["running"])
+    due_after_5 = target == "prod" and day_ts.hour >= BACKUP_HOUR
+    due_morning = target == "prod" and day_ts.hour >= MORNING_HOUR and st.get("morning_day") != day_ts.strftime("%Y-%m-%d")
+    if due_after_5:
+        second["backup"] = backup
+        second["reconcile"] = reconcile
+    if due_morning:
+        second["unsent"] = unsent
+    r2 = parallel(second, max(5.0, 35 - (time.time() - started)))
+    facts["levels"].update(r2.get("nodb", {}).get("levels", {}))
+    if target == "prod":
+        mark = Path("~/algo-watch/mac_pull_ok").expanduser()
+        mark_ts = int(mark.stat().st_mtime) if mark.exists() else None
+        facts["levels"]["mac"] = judge_mac(mark_ts, st.get("born"), now)
+    b = r2.get("backup")
+    if b and "backup" in b:
+        v = judge_backup(b["backup"])
+        if v is not None:
+            facts["levels"]["backup"] = v
+        facts["cache"] = b["cache"]
+    if "reconcile" in r2:
+        facts["levels"]["reconcile"] = judge_reconcile(r2["reconcile"]["reconcile"], now)
+    if due_morning:
+        m = {}
+        if b:
+            m["backup"] = b.get("last_backup", "")
+        if "mac" in facts["levels"]:
+            m["mac"] = facts["levels"]["mac"][1]
+        if "reconcile" in facts["levels"]:
+            m["reconcile"] = facts["levels"]["reconcile"][1]
+        if "disk" in facts["metrics"]:
+            m["disk"] = facts["metrics"]["disk"][1]
+        if "mem" in facts["metrics"]:
+            m["mem"] = facts["metrics"]["mem"][1]
+        if "unsent" in r2:
+            m["unsent"] = str(r2["unsent"].get("unsent", "?"))
+        facts["morning"] = m
+    return facts
+
+
+def _check_sums(folder):
+    sums = folder / "SHA256SUMS"
+    if not sums.is_file():
+        return "none"
+    try:
+        for line in sums.read_text().splitlines():
+            digest, _, name = line.partition("  ")
+            h = hashlib.sha256()
+            with (folder / name.strip()).open("rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+            if h.hexdigest() != digest.strip():
+                return "bad"
+    except OSError:
+        return "bad"
+    return "ok"
+
+
+# ─────────────────────────────────────────────── main ──
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--target", choices=("prod", "stage"), required=True)
+    ap.add_argument("--mute", type=int, help="minutes (<= 120): count the facts, send nothing")
+    ap.add_argument("--env-file")
+    ap.add_argument("--now", type=int, help="epoch seconds instead of the clock (for tests)")
+    args = ap.parse_args(argv)
+    target, now = args.target, args.now or int(time.time())
+    home = Path("~/algo-watch").expanduser()
+    home.mkdir(parents=True, exist_ok=True)
+    paths = state_paths(home, target)
+    env_file = args.env_file or ENV_FILE[target]
+    cfg = mail_config(env_file, os.environ)
+
+    lock = (home / ("lock-%s" % target)).open("a+")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.seek(0)
+        try:
+            since = int(lock.read().strip() or now)
+        except ValueError:
+            since = now
+        mark = home / ("stuck-%s.mark" % target)
+        if now - since > STUCK_LOCK_SECONDS and not (mark.exists() and now - mark.stat().st_mtime < 3 * HOUR) and cfg["to"]:
+            try:
+                title, _, first, row = info_for("stuck")
+                send_mail(cfg, "[%s] %s" % ("stage" if target == "stage" else "ALGO", title),
+                          "Предыдущий проход сторожа не кончился за %s.\nЧто сделать первым: %s (инструкция, строка «%s»)\nТехническое имя: stuck" % (dur(now - since), first, row))
+                mark.touch()
+            except Exception as exc:
+                log(home, "stuck letter failed: " + type(exc).__name__)
+        return 0
+    lock.seek(0)
+    lock.truncate()
+    lock.write(str(now))
+    lock.flush()
+
+    st, corrupt = load_state(paths)
+    if args.mute is not None:
+        st = st or new_state(now)
+        st["mute_until"] = now + min(max(args.mute, 0), 120) * MIN
+        save_state(paths, st)
+        return 0
+    facts = collect(target, st or new_state(now), now, env_file)
+    if corrupt:
+        facts["watch_reset"] = True
+    mail, new = decide(facts, st, now)
+    saved = save_state(paths, new)
+    if not saved:
+        syslog.syslog(syslog.LOG_ERR, "algo-watch: the state cannot be written anywhere; no letters")
+        return 1
+    if mail is None:
+        return 0
+    if not cfg["to"]:
+        log(home, "no address for letters")
+        return 1
+    try:
+        send_mail(cfg, mail["subject"], mail["body"])
+    except Exception as exc:                              # only the kind of the error: never a value
+        log(home, "send failed: " + type(exc).__name__)
+        return 1
+    save_state(paths, commit_sent(new, mail, now))
+    log(home, "sent: " + mail["kind"] + " " + ",".join(i["key"] for i in mail["items"])[:200])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

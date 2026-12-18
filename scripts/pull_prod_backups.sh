@@ -53,5 +53,10 @@ mv -f "$index" "$OUT/СПИСОК_БЭКАПОВ.txt"
 
 # retention: presented folders older than 30 days (the mirror is pruned by the server's own 14-day retention via --delete)
 find "$OUT" -mindepth 1 -maxdepth 1 -type d -mtime +30 -exec rm -rf {} +
+# ALGO-68: the mark that the watchman on the server reads («the copy on the Mac is older than 3 days» is a warning). Only after the pull and the
+# check of the sums were good; a failed mark never turns a good pull into a failed one.
+if [ "$bad" -eq 0 ]; then
+  ssh -o BatchMode=yes -o ConnectTimeout=20 "$SERVER" 'mkdir -p ~/algo-watch && touch ~/algo-watch/mac_pull_ok' || echo "=== $(date '+%F %T') mark on the server failed (the pull itself is fine)"
+fi
 echo "=== $(date '+%F %T') pull done, backups=$(ls -d "$OUT"/2*/ 2>/dev/null | wc -l | tr -d ' ') bad=$bad"
 exit $bad

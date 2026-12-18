@@ -918,6 +918,8 @@ def main(argv=None):
     ap.add_argument("--target", choices=("prod", "stage"), required=True)
     ap.add_argument("--mute", type=int, help="minutes (<= 120): count the facts, send nothing")
     ap.add_argument("--env-file")
+    ap.add_argument("--check-env", action="store_true", help="exit 3 when the env file lacks the address or the mail key (used by install_watch.sh)")
+    ap.add_argument("--trial", action="store_true", help="send the trial letter and exit")
     ap.add_argument("--now", type=int, help="epoch seconds instead of the clock (for tests)")
     args = ap.parse_args(argv)
     target, now = args.target, args.now or int(time.time())
@@ -927,6 +929,19 @@ def main(argv=None):
     env_file = args.env_file or ENV_FILE[target]
     cfg = mail_config(env_file, os.environ)
 
+    if args.check_env:
+        missing = [n for n, k in (("SMTP_USER", "user"), ("SMTP_PASSWORD", "password"), ("WATCH_EMAIL or ADMIN_NOTIFICATION_EMAIL", "to")) if not cfg[k]]
+        if missing:
+            print("env file of %s lacks: %s" % (target, ", ".join(missing)), file=sys.stderr)
+        return 3 if missing else 0
+    if args.trial:
+        try:
+            send_mail(cfg, "[%s] Сторож ALGO установлен" % ("stage" if target == "stage" else "ALGO"),
+                      "Это пробное письмо: сторож (%s) поставлен и проверяет сервер каждую минуту.\nНе пришло утреннее письмо — смотреть инструкцию, строка «docker»." % target)
+        except Exception as exc:
+            print("trial letter failed: " + type(exc).__name__, file=sys.stderr)
+            return 1
+        return 0
     lock = (home / ("lock-%s" % target)).open("a+")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

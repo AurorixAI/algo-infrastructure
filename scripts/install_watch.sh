@@ -2,6 +2,7 @@
 # Installs (or removes) the watchman of one target in the crontab of the user that runs it (user `algo`, not root):
 #   scripts/install_watch.sh <prod|stage>          copy algo_watch.py to ~/algo-watch/, add one cron line, send a trial letter
 #   scripts/install_watch.sh <prod|stage> --remove remove that line (the files stay)
+# A new install (no line of the target in the crontab) starts the state of the target again; a repeat keeps it.
 # Safe to repeat: the line of the target is replaced, never duplicated. The crontab is saved first; the number of the OTHER lines before and
 # after must be equal, otherwise the saved crontab is put back and the script refuses. No address or mail key in the env file of the target -> refuses.
 set -euo pipefail
@@ -21,6 +22,7 @@ BACKUP="$DIR/crontab.before.$(date +%Y%m%d%H%M%S)"
 crontab -l > "$BACKUP" 2>/dev/null || : > "$BACKUP"
 others() { grep -v -F "$MARK" "$1" | grep -c . || true; }
 BEFORE="$(others "$BACKUP")"
+HAD="$(grep -c -F "$MARK" "$BACKUP" || true)"
 NEW="$(mktemp "$DIR/crontab.new.XXXXXX")"
 grep -v -F "$MARK" "$BACKUP" > "$NEW" || true
 [ "$MODE" = "--remove" ] || echo "$LINE" >> "$NEW"
@@ -39,4 +41,8 @@ if [ "$MODE" = "--remove" ]; then
   exit 0
 fi
 echo "installed $TARGET; other lines: $AFTER; saved: $BACKUP"
+if [ "$HAD" = 0 ]; then   # the line was not there (first install or after a removal): the old «last run» would be told as «the server did not work»
+  STATE="state.json"; [ "$TARGET" = "prod" ] || STATE="state-$TARGET.json"
+  rm -f "$DIR/$STATE" "/dev/shm/algo-watch-$(id -u)-$STATE"
+fi
 python3 "$DIR/algo_watch.py" --target "$TARGET" --trial && echo "trial letter sent"

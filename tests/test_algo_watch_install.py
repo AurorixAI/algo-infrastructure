@@ -85,6 +85,28 @@ class Install(Base):
         self.assertEqual([l for l in self.cron() if "algo-watch:" in l and "prod" in l], [])
         self.assertIn("0 3 * * * /usr/local/sbin/other-job", self.cron())
 
+    def test_a_new_install_after_a_removal_starts_the_state_again_and_a_repeat_keeps_it(self):
+        self.env_file()
+        state = self.home / "algo-watch" / "state.json"
+        self.assertEqual(self.run_script("install_watch.sh", "prod").returncode, 0)
+        state.write_text('{"v": 1, "keys": {}, "last_run": 1000}')
+        self.assertEqual(self.run_script("install_watch.sh", "prod").returncode, 0)             # the line is there: a repeat, the state stays
+        self.assertTrue(state.exists())
+        self.assertEqual(self.run_script("install_watch.sh", "prod", "--remove").returncode, 0)
+        self.assertTrue(state.exists())                                                          # the removal keeps the files
+        self.assertEqual(self.run_script("install_watch.sh", "prod").returncode, 0)             # no line: the old «last run» would be told as «server did not work»
+        self.assertFalse(state.exists())
+
+    def test_the_state_of_the_other_target_is_not_touched(self):
+        self.env_file()
+        self.env_file(name=".env.preview")
+        other = self.home / "algo-watch" / "state-stage.json"
+        self.assertEqual(self.run_script("install_watch.sh", "stage").returncode, 0)
+        self.assertEqual(self.run_script("install_watch.sh", "stage", "--remove").returncode, 0)
+        other.write_text('{"v": 1, "keys": {}, "last_run": 1000}')
+        self.assertEqual(self.run_script("install_watch.sh", "prod").returncode, 0)
+        self.assertTrue(other.exists())
+
     def test_refuses_without_address_or_key_and_leaves_the_crontab(self):
         for text in ("SMTP_USER=u\nSMTP_PASSWORD=p\n", "SMTP_USER=u\nADMIN_NOTIFICATION_EMAIL=a@b.test\n", "WATCH_EMAIL=a@b.test\nSMTP_PASSWORD=p\n"):
             self.env_file(text)

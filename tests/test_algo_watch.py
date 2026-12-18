@@ -94,7 +94,7 @@ class Hysteresis(unittest.TestCase):
         self.assertEqual(down["since"], T0 + 3 * 60)
         self.assertEqual((up["since"], up["until"]), (T0 + 3 * 60, T0 + 5 * 60))
         self.assertIn("с 06:03", s.mails[0][1]["subject"])
-        self.assertIn("(2 мин)", s.mails[1][1]["body"])
+        self.assertIn("06:03–06:05 (2 мин)", s.mails[1][1]["subject"])
 
     def test_03_standing_alarm_repeats_every_three_hours(self):
         s = Sim()
@@ -290,7 +290,7 @@ class Morning(unittest.TestCase):
         for i in range(2):
             _, st = W.decide({"levels": {"svc:exam": FAIL}}, st, now - 120 + i * 60)
         mail, st = W.decide({"morning": {"disk": "40%"}, "levels": {"svc:exam": FAIL}}, st, now)
-        self.assertIn("Не работает: Экзамены и печать не работает", mail["subject"])
+        self.assertEqual(mail["subject"], "[ALGO] Не всё работает — Сервис экзаменов и печати не работает")
         self.assertIn("Сбоев за сутки: 1", mail["body"])
 
     def test_22_zone_of_the_machine_does_not_change_the_morning_minute(self):

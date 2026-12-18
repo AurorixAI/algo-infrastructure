@@ -216,7 +216,7 @@ class E2E(unittest.TestCase):
         self.run_watch(0)
         self.assertEqual(self.subjects(), [])
         self.run_watch(1)
-        self.assertEqual(self.subjects(), ["[ALGO] Экзамены и печать не работает — с 06:00"])
+        self.assertEqual(self.subjects(), ["[ALGO] Сервис экзаменов и печати не работает — с 06:00"])
         body = self.sink.letters[0].get_content()
         self.assertIn("Что увидит центр: экзамены и печать работ не открываются", body)
         self.assertIn("Техническое имя: svc:exam", body)
@@ -226,7 +226,7 @@ class E2E(unittest.TestCase):
         self.run_watch(2)
         self.run_watch(3)
         self.assertEqual(len(self.subjects()), 2)
-        self.assertTrue(self.subjects()[1].startswith("[ALGO] Восстановлено: Экзамены и печать не работает"), self.subjects()[1])
+        self.assertTrue(self.subjects()[1].startswith("[ALGO] Восстановлено: «Сервис экзаменов и печати не работает»"), self.subjects()[1])
         self.assertIn("(2 мин)", self.sink.letters[1].get_content())
         for f in (self.home / "algo-watch").iterdir():
             if f.is_file():
@@ -279,7 +279,7 @@ class E2E(unittest.TestCase):
         self.run_watch(3 * 60)                                         # 09:00 Tashkent
         self.assertEqual(self.subjects(), ["[ALGO] Всё работает"])
         body = self.sink.letters[0].get_content()
-        for part in ("Последняя ночная копия", "Копия на Mac", "Ночная сверка денег: сверка денег прошла: clean", "Диск:", "Сбоев за сутки: 0", "Ошибок 500 за сутки: 0"):
+        for part in ("Последняя ночная копия", "Копия на Mac", "Ночная сверка денег: прошла, статус «clean»", "Диск:", "Сбоев за сутки: 0", "Ошибок 500 за сутки: 0"):
             self.assertIn(part, body)
         self.run_watch(3 * 60 + 1)
         self.assertEqual(len(self.subjects()), 1)
@@ -311,7 +311,7 @@ class E2E(unittest.TestCase):
             self.run_watch(m)
         self.assertEqual(self.subjects(), [])
         self.run_watch(5)                                              # the pause ends at m5
-        self.assertEqual(self.subjects(), ["[ALGO] Экзамены и печать не работает — с 06:01"])
+        self.assertEqual(self.subjects(), ["[ALGO] Сервис экзаменов и печати не работает — с 06:01"])
 
     def test_corrupt_state_starts_again_with_one_letter(self):
         (self.home / "algo-watch" / "state.json").write_text("{not json")

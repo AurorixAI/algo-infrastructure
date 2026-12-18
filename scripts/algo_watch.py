@@ -59,9 +59,9 @@ STUCK_LOCK_SECONDS = 3 * MIN
 SVC = {  # container name without the prefix -> (name, what the centre sees)
     "auth": ("Кабинет (вход, оплаты, зарплата)", "никто не может войти и работать в кабинете"),
     "diagnostic": ("Диагностика", "ученики не могут пройти диагностику"),
-    "exam": ("Экзамены и печать", "экзамены и печать работ не открываются"),
+    "exam": ("Сервис экзаменов и печати", "экзамены и печать работ не открываются"),
     "content": ("Банк задач", "задачи не загружаются в экзаменах и диагностике"),
-    "frontend": ("Экраны приложения", "страницы приложения не открываются"),
+    "frontend": ("Сервис экранов приложения", "страницы приложения не открываются"),
     "nginx": ("Входная дверь сайта (nginx)", "весь сайт не открывается"),
     "landing": ("Страница сайта (stage)", "посадочная страница stage не открывается"),
 }
@@ -264,14 +264,14 @@ def judge_reconcile(row, now):
         return 2, "последняя сверка денег не закончена"
     if row["status"] not in RECONCILE_OK:
         return 2, "последняя сверка денег закончилась со статусом «%s»" % row["status"]
-    return 0, "сверка денег прошла: %s" % row["status"]
+    return 0, "прошла, статус «%s»" % row["status"]
 
 
 def judge_mac(mark_ts, born, now):
     base = mark_ts or born or now
     if now - base > 3 * DAY:
         return 1, ("отметка копии на Mac старше 3 суток (%s)" % hhmm(base, now)) if mark_ts else "отметки копии на Mac нет с установки сторожа"
-    return 0, "копия на Mac свежая"
+    return 0, "свежая"
 
 
 def metric_level(kind, value, prev):
@@ -458,7 +458,7 @@ def _item_text(it, now):
     if t == "event":
         head = title if n <= 1 else "%s (%d раз)" % (title, n)
     elif t == "up":
-        head = "Восстановлено: %s — не работало с %s до %s (%s)" % (title, hhmm(it["since"], now), hhmm(it["until"], now), dur(it["until"] - it["since"]))
+        head = "Восстановлено: «%s» — %s–%s (%s)" % (title, hhmm(it["since"], now), hhmm(it["until"], now), dur(it["until"] - it["since"]))
     elif t == "flap":
         head = "%s: то работает, то нет — молчим по этому пункту час" % title
     elif t == "repeat":
@@ -492,7 +492,7 @@ def render_morning(info, st, items, now, target):
     alarm = [k for k, v in bad if v["actual"] == 2]
     prefix = "[stage] " if target == "stage" else "[ALGO] "
     if alarm:
-        head = "Не работает: " + "; ".join(info_for(k)[0] for k in alarm)
+        head = "Не всё работает — " + info_for(alarm[0])[0] + (" (и ещё %d)" % (len(alarm) - 1) if len(alarm) > 1 else "")
     elif bad:
         head = "Всё работает, есть предупреждения: " + "; ".join(info_for(k)[0] for k, _ in bad)
     else:
@@ -513,10 +513,11 @@ def render_morning(info, st, items, now, target):
         lines.append("Сейчас не в порядке:")
         for k, v in bad:
             lines.append("  - %s — с %s (%s)" % (info_for(k)[0], hhmm(v["since"], now), v["detail"]))
-    if items:
+    news = [i for i in items if i["type"] not in ("down", "escalate", "repeat")]       # the standing ones are listed above
+    if news:
         lines.append("")
         lines.append("Что изменилось за последнюю минуту:")
-        lines.extend(_item_text(i, now)[1] for i in items)
+        lines.extend(_item_text(i, now)[1] for i in news)
     lines.append("")
     lines.append("Не пришло это письмо к 10:00 — лежит сама машина или почта: смотреть панель хостинга (инструкция, строка «docker»).")
     return prefix + head, "\n".join(lines)
@@ -816,7 +817,7 @@ def collect(target, st, now, env_file):
         last_info = "нет копий"
         if last is not None:
             size = sum(f.stat().st_size for f in last.glob("*.dump"))
-            last_info = "%s, %d МБ" % (hhmm(last.stat().st_mtime, now) + " " + last.name, size // 1048576)
+            last_info = "%s по Ташкенту, %d МБ" % (tk(last.stat().st_mtime).strftime("%d.%m %H:%M"), size // 1048576)
         return {"backup": info, "cache": cache, "last_backup": last_info}
 
     def reconcile():

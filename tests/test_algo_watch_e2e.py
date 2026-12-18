@@ -49,9 +49,14 @@ if a[0] == "exec" and "curl" in a:
         print('{"status":"ok"}\n200')
     sys.exit(0)
 if a[0] == "exec" and "psql" in a:
+    if st.get("psql_fail"):
+        sys.stderr.write("psql: error: connection refused\n"); sys.exit(2)
     print(st.get("reconcile", ""))
     sys.exit(0)
 if a[0] == "logs":
+    open(d + "/logs.calls", "a").write(a[-1] + "\n")
+    if a[-1] not in ("algo-staging-nginx", "algo-staging-auth") or st.get("logs_fail"):    # the real one answers an unknown name with an error
+        sys.stderr.write("Error response from daemon: No such container: %%s\n" %% a[-1]); sys.exit(1)
     p = d + "/nginx.log"
     sys.stdout.write(open(p).read() if os.path.exists(p) and a[-1].endswith("nginx") else "")
     sys.exit(0)
@@ -69,17 +74,24 @@ else:
     print("200 0.05")
 '''
 FAKE_DF = r'''#!%(py)s
-import sys
+import json, os, sys
+if json.load(open(os.environ["FAKE_DIR"] + "/state.json")).get("df_fail"):
+    sys.exit(1)
 print("Filesystem 1024-blocks Used Available Capacity Mounted on")
 print("/dev/x 100 40 60 40%% /")
 '''
 FAKE_FREE = r'''#!%(py)s
+import json, os, sys
+if json.load(open(os.environ["FAKE_DIR"] + "/state.json")).get("free_fail"):
+    sys.exit(1)
 print("              total        used        free      shared  buff/cache   available")
 print("Mem:           7900        3000        1000         100        3900        3900")
 print("Swap:          2047         985        1062")
 '''
 FAKE_OPENSSL = r'''#!%(py)s
-import sys
+import json, os, sys
+if json.load(open(os.environ["FAKE_DIR"] + "/state.json")).get("openssl_fail"):
+    sys.exit(1)
 print("-----BEGIN CERTIFICATE-----" if "s_client" in sys.argv else "notAfter=Feb 20 00:00:00 2027 GMT")
 '''
 
@@ -255,7 +267,7 @@ class E2E(unittest.TestCase):
         self.set(missing=["algo-staging-content-redis"])
         self.run_watch(0)
         self.run_watch(1)
-        self.assertIn("Быстрая память «content» не работает", self.subjects()[0])
+        self.assertIn("Быстрая память банка задач не работает", self.subjects()[0])
 
     def test_stage_errors_do_not_reach_prod_and_prod_errors_do_not_reach_stage(self):
         lines = []
@@ -303,6 +315,65 @@ class E2E(unittest.TestCase):
         self.run_watch(0)
         self.run_watch(1)
         self.assertEqual(self.subjects(), ["[ALGO] Предупреждение: Копия баз на Mac давно не обновлялась — с 06:00"])
+
+    def test_stage_reads_the_one_nginx_of_the_machine(self):
+        self.seed_morning_done("stage")
+        self.run_watch(0, target="stage")
+        self.assertEqual(set((self.fake / "logs.calls").read_text().split()), {"algo-staging-nginx"})
+
+    def test_mute_waits_for_the_pass_in_progress_and_says_until_when(self):
+        lock = open(self.home / "algo-watch" / "lock-prod", "a+")
+        self.addCleanup(lock.close)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        threading.Timer(1.5, lambda: fcntl.flock(lock, fcntl.LOCK_UN)).start()
+        p = self.run_watch(0, "--mute", "5")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("пауза до 06:05", p.stdout)
+        self.assertEqual(json.loads((self.home / "algo-watch" / "state.json").read_text())["mute_until"], T0 + 5 * 60)
+
+    def test_mute_that_could_not_take_the_lock_says_so_and_fails(self):
+        import contextlib
+        import io
+        from unittest import mock
+        lock = open(self.home / "algo-watch" / "lock-prod", "a+")
+        self.addCleanup(lock.close)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}), mock.patch.object(W, "MUTE_WAIT", 1), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = W.main(["--target", "prod", "--env-file", str(self.env_file), "--now", str(T0), "--mute", "5"])
+        self.assertEqual(rc, 1)
+        self.assertNotIn("пауза до", out.getvalue())
+        self.assertIn("пауза не поставлена", err.getvalue())
+        self.assertEqual(json.loads((self.home / "algo-watch" / "state.json").read_text()).get("mute_until"), 0)
+
+    def test_a_check_that_fails_is_a_blind_key_not_a_silence(self):
+        for flag, words in (("logs_fail", "журнал ошибок сайта"), ("psql_fail", "ночную сверку денег"), ("df_fail", "место на диске"),
+                            ("free_fail", "память сервера"), ("openssl_fail", "срок сертификата")):
+            with self.subTest(flag):
+                self.sink.letters.clear()
+                (self.home / "algo-watch" / "state.json").unlink()
+                self.seed_morning_done()
+                self.set(**{flag: True})
+                self.run_watch(0)
+                self.assertEqual(self.subjects(), [])
+                self.run_watch(1)
+                self.assertEqual(self.subjects(), ["[ALGO] Сторож не видит: %s — с 06:00" % words])
+                self.assertIn("blind:", self.sink.letters[0].get_content())
+                self.set()
+                self.run_watch(2)
+                self.run_watch(3)
+                self.assertEqual(len(self.subjects()), 2)
+                self.assertTrue(self.subjects()[1].startswith("[ALGO] Восстановлено: «Сторож не видит: %s»" % words), self.subjects()[1])
+                self.assertTrue(self.sink.letters[1].get_content().split("\n\n— сторож")[0].splitlines()[-1].startswith("  Что было: "))
+
+    def test_the_morning_letter_says_it_could_not_check_instead_of_dropping_the_line(self):
+        (self.home / "algo-watch" / "state.json").unlink()
+        self.set(df_fail=True, free_fail=True, psql_fail=True)
+        self.run_watch(3 * 60)
+        body = self.sink.letters[0].get_content()
+        for label in ("Диск", "Память", "Ночная сверка денег"):
+            self.assertIn("%s: не удалось проверить" % label, body)
 
     def test_mute_holds_the_letter_until_it_ends(self):
         self.run_watch(0, "--mute", "5")

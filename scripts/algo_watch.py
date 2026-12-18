@@ -54,6 +54,10 @@ LIMIT_HOUR, LIMIT_DAY = 10, 40
 GAP_SECONDS = 5 * MIN
 MORNING_HOUR, BACKUP_HOUR = 9, 5
 STUCK_LOCK_SECONDS = 3 * MIN
+FIRST_GROUP, WHOLE_CHECK, MAIL_TIMEOUT = 25, 35, 15    # seconds: the checks that need nothing first, all checks, one letter; the sum of the last two stays under the 55 of cron
+MUTE_WAIT = 70                                          # --mute waits so long for the pass in progress (a pass lasts up to 55 s)
+EVENT_KEEP = 2 * DAY                                    # an event key without waiting hits is forgotten after so long
+NOT_CHECKED = "не удалось проверить"
 
 # ─────────────────────────────────────────────── words (for the owner; the same «first» sentences stand in docs/engineering/RUNBOOK_INCIDENT.md) ──
 SVC = {  # container name without the prefix -> (name, what the centre sees)
@@ -65,9 +69,12 @@ SVC = {  # container name without the prefix -> (name, what the centre sees)
     "nginx": ("Входная дверь сайта (nginx)", "весь сайт не открывается"),
     "landing": ("Страница сайта (stage)", "посадочная страница stage не открывается"),
 }
-for _d in ("auth", "diagnostic", "exam", "content"):
-    SVC[_d + "-db"] = ("База данных «%s»" % _d, "сервис «%s» отвечает ошибками или не открывается, данные на диске целы" % _d)
-    SVC[_d + "-redis"] = ("Быстрая память «%s»" % _d, "сервис «%s» может работать медленно или отказывать" % _d)
+for _d, _who, _part in (("auth", "кабинета", "кабинет"), ("diagnostic", "диагностики", "диагностика"), ("exam", "экзаменов", "экзамены"),
+                        ("content", "банка задач", "банк задач")):
+    SVC[_d + "-db"] = ("База " + _who, "раздел «%s» отвечает ошибками или не открывается, данные на диске целы" % _part)
+    SVC[_d + "-redis"] = ("Быстрая память " + _who, "раздел «%s» может работать медленно или отказывать" % _part)
+BLIND = {"external": "страницы сайта снаружи", "logs": "журнал ошибок сайта", "disk": "место на диске", "mem": "память сервера", "cert": "срок сертификата",
+         "backup": "ночные копии баз", "reconcile": "ночную сверку денег"}
 
 PAGES = {"login": "вход в приложение", "home": "сайт algolab.me", "console": "консоль"}
 # kind -> (title, what the centre sees, what to do first, row of the runbook). {n} = name of the service / page / path
@@ -90,6 +97,7 @@ KINDS = {
     "docker": ("Сервер не отвечает на проверку", "возможно, сервер перегружен или docker завис", "Зайти на сервер, `uptime`, `docker ps`; если не отвечает — панель хостинга.", "docker"),
     "gap": ("Сервер не работал", "в это время сайт не работал", "Проверить, что все контейнеры поднялись (`docker ps`), затем `nginx -s reload` и вход в приложение.", "gap"),
     "reset": ("Сторож перезапущен с нуля", "для центра ничего не меняется", "Проверить `~/algo-watch/`: диск, права на запись, `watch.log`.", "watch"),
+    "blind": ("Сторож не видит: {n}", "сторож не видит этот показатель, сам сайт может быть цел", "Проверить этот показатель на сервере вручную (команда в инструкции) и посмотреть `~/algo-watch/watch.log`.", "blind"),
     "stuck": ("Сторож завис", "в это время сторож не проверяет сайт", "Проверить `~/algo-watch/`: диск, права на запись, `watch.log`.", "watch"),
 }
 ROWS = sorted({v[3] for v in KINDS.values()})
@@ -105,6 +113,8 @@ def name_of(key):
         return SVC.get(rest, (rest, ""))[0] if rest != "machine" else "на машине"
     if k == "page":
         return PAGES.get(rest, rest)
+    if k == "blind":
+        return BLIND.get(rest, rest)
     return rest
 
 
@@ -336,7 +346,7 @@ def _observe(st, key, level, detail, now):
     k["actual"] = new
 
 
-def _event(st, key, ident, value, now, text):
+def _event(st, key, ident, value, now):
     prev = st["counters"].get(key)
     st["counters"][key] = [ident, value]
     if prev is None or prev[0] != ident or value < prev[1]:
@@ -390,8 +400,9 @@ def decide(facts, state, now):
     st["day500"] = [e for e in st["day500"] if now - e[0] <= DAY]
     st["incidents"] = [e for e in st["incidents"] if now - e[0] <= DAY]
     for key, (ident, value) in facts.get("counters", {}).items():
-        _event(st, key, ident, value, now, "")
+        _event(st, key, ident, value, now)
 
+    st["events"] = {k: e for k, e in st["events"].items() if e["pending"] or now - e["last_sent"] <= EVENT_KEEP}     # the keys of 500 on paths would grow for ever
     items = []
     for key, k in sorted(st["keys"].items()):
         k["flips"] = [t for t in k["flips"] if now - t < FLAP_WINDOW]
@@ -465,13 +476,15 @@ def _item_text(it, now):
         head = "Всё ещё: %s — с %s" % (title, hhmm(it["since"], now))
     else:
         head = "%s — с %s" % (title, hhmm(it["since"], now))
-        if t == "down" and it["level"] == 1:
+        if t == "down" and it["level"] == 1 and kind_of(key) != "blind":
             head = "Предупреждение: " + head
     lines = [head]
     if t != "up":
         lines.append("  Что увидит центр: " + sees)
         lines.append("  Что сделать первым: %s (инструкция, строка «%s»)" % (first, row))
-    if it.get("detail"):
+    if t == "up":
+        lines.append("  Что было: " + sees)
+    elif it.get("detail"):
         lines.append("  Техническое имя: %s — %s" % (key, it["detail"]))
     else:
         lines.append("  Техническое имя: %s" % key)
@@ -573,7 +586,7 @@ def send_mail(cfg, subject, body):
     """The only place that sends. STARTTLS on every host except the loopback (the test receiver); raises on failure."""
     msg = MIMEText(body, "plain", "utf-8")                # compat32 keeps the words of the subject as they are
     msg["From"], msg["To"], msg["Subject"] = cfg["from"], cfg["to"], encode_subject(subject)
-    with smtplib.SMTP(cfg["host"], cfg["port"], timeout=20) as s:
+    with smtplib.SMTP(cfg["host"], cfg["port"], timeout=MAIL_TIMEOUT) as s:
         if cfg["host"] not in ("127.0.0.1", "localhost", "::1"):
             s.starttls(context=ssl.create_default_context())
         if cfg["user"] and cfg["password"]:
@@ -637,6 +650,18 @@ def run(cmd, timeout, text=None):
     r = subprocess.run(cmd, input=text if text is not None else "", stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, universal_newlines=True,
                        errors="replace")
     return r.returncode, r.stdout, r.stderr
+
+
+def take_lock(lock, wait):
+    end = time.time() + wait
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            if time.time() >= end:
+                return False
+            time.sleep(0.5)
 
 
 def parallel(tasks, deadline):
@@ -716,83 +741,78 @@ def collect(target, st, now, env_file):
             ct["oom:machine"] = ("host", vm)
         return {"levels": lv, "counters": ct, "running": [n for n in names if n in rows and rows[n][2] == "running"]}
 
-    def nodb(running):
-        out = {}
-        for s in SERVICES[:4]:
-            c = pre + s
-            if c not in running:
-                continue
-            path = "/api/v1/health" if s == "content" else "/health/ready" if s == "auth" else "/health"
+    def nodb(svc):
+        c = pre + svc
+        path = "/api/v1/health" if svc == "content" else "/health/ready" if svc == "auth" else "/health"
+        try:
+            rc, body, _ = run(["docker", "exec", c, "curl", "-s", "--max-time", "5", "-w", "\n%{http_code}", "http://localhost:%d%s" % (PORTS[svc], path)], 10)
+        except (subprocess.TimeoutExpired, OSError):
+            return {"levels": {"nodb:" + svc: (2, "проверка базы не ответила в срок")}}
+        text, _, code = body.rstrip().rpartition("\n")
+        if svc == "content":
             try:
-                rc, body, _ = run(["docker", "exec", c, "curl", "-s", "--max-time", "5", "-w", "\n%{http_code}", "http://localhost:%d%s" % (PORTS[s], path)], 10)
-            except (subprocess.TimeoutExpired, OSError):
-                out["nodb:" + s] = (2, "проверка базы не ответила в срок")
-                continue
-            text, _, code = body.rstrip().rpartition("\n")
-            if s == "content":
-                try:
-                    ok = json.loads(text).get("status") == "ok"
-                except ValueError:
-                    ok = False
-                out["nodb:" + s] = (0, "база отвечает") if ok else (2, "ручка здоровья: статус не ok")
-            else:
-                out["nodb:" + s] = (0, "база отвечает") if code.strip() == "200" else (2, "%s вернул %s" % (path, code.strip() or "ничего"))
-        return {"levels": out}
+                ok = json.loads(text).get("status") == "ok"
+            except ValueError:
+                ok = False
+            return {"levels": {"nodb:" + svc: (0, "база отвечает") if ok else (2, "ручка здоровья: статус не ok")}}
+        return {"levels": {"nodb:" + svc: (0, "база отвечает") if code.strip() == "200" else (2, "%s вернул %s" % (path, code.strip() or "ничего"))}}
 
     def curl(url):
         rc, out, _ = run(["curl", "-s", "-o", "/dev/null", "-A", UA, "--max-time", "10", "-w", "%{http_code} %{time_total}", url], 13)
         code, _, secs = out.partition(" ")
         return code.strip(), float(secs or 0)
 
-    def external():
-        out = {}
+    def cabinet():
         try:
             code, _ = curl("https://%s/api/v1/auth/me" % hosts["app"])
-            out["cabinet"] = (0, "без куки отвечает 401") if code == "401" else (2, "GET /api/v1/auth/me без куки вернул %s вместо 401" % (code or "ничего"))
+            return {"levels": {"cabinet": (0, "без куки отвечает 401") if code == "401" else (2, "GET /api/v1/auth/me без куки вернул %s вместо 401" % (code or "ничего"))}}
         except (subprocess.TimeoutExpired, OSError, ValueError):
-            out["cabinet"] = (2, "адрес кабинета не ответил за 10 секунд")
-        for page, path in (("login", "/login"), ("home", "/"), ("console", "/")):
-            url = "https://%s%s" % (hosts["app" if page == "login" else page], path)
-            try:
-                code, secs = curl(url)
-                out["page:" + page] = (0, "открывается") if code == "200" and secs <= 10 else (2, "%s: код %s, %.1f с" % (url, code or "-", secs))
-            except (subprocess.TimeoutExpired, OSError, ValueError):
-                out["page:" + page] = (2, "%s не ответил за 10 секунд" % url)
-        return {"levels": out}
+            return {"levels": {"cabinet": (2, "адрес кабинета не ответил за 10 секунд")}}
+
+    def page(name, path):
+        url = "https://%s%s" % (hosts["app" if name == "login" else name], path)
+        try:
+            code, secs = curl(url)
+            return {"levels": {"page:" + name: (0, "открывается") if code == "200" and secs <= 10 else (2, "%s: код %s, %.1f с" % (url, code or "-", secs))}}
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            return {"levels": {"page:" + name: (2, "%s не ответил за 10 секунд" % url)}}
 
     def logs():
         try:
-            rc, out, err = run(["docker", "logs", "--since", "5m", "--tail", "20000", pre + "nginx"], 15)
+            rc, out, err = run(["docker", "logs", "--since", "5m", "--tail", "20000", "algo-staging-nginx"], 15)   # one nginx serves both targets
         except (subprocess.TimeoutExpired, OSError):
-            return {}
+            return {"blind": "docker logs не ответил в срок"}
+        if rc != 0:
+            return {"blind": "docker logs вернул ошибку"}
         minutes, unknown, lines = parse_log(out + "\n" + err, target, now)
         res = {"minutes": minutes}
         res["levels"] = {"logread": (1, "не разобрано %d%% строк журнала nginx" % round(unknown * 100)) if lines >= 10 and unknown > 0.2 else (0, "журнал читается")}
         return res
 
-    def system():
-        out = {}
+    def disk():
         try:                                              # df: the highest of the space and the inodes of the root disk
-            used = [int(run(["df", flag, "/"], 8)[1].strip().splitlines()[-1].split()[4].rstrip("%")) for flag in ("-P", "-Pi")]
-            out["disk"] = (max(used), "место занято на %d%%, inode на %d%%" % tuple(used))
+            used = [int(run(["df", flag, "/"], 6)[1].strip().splitlines()[-1].split()[4].rstrip("%")) for flag in ("-P", "-Pi")]
         except (subprocess.TimeoutExpired, OSError, IndexError, ValueError):
-            pass
+            return {"blind": "df не дал ответа"}
+        return {"metrics": {"disk": (max(used), "место занято на %d%%, inode на %d%%" % tuple(used))}}
+
+    def mem():
         try:                                              # free -m: «Mem: total used free shared buff/cache available», «Swap: total used free»
             rows = {l.split(":")[0]: l.split(":")[1].split() for l in run(["free", "-m"], 8)[1].splitlines() if ":" in l}
             avail, swap_total, swap_used = int(rows["Mem"][5]), int(rows["Swap"][0]), int(rows["Swap"][1])
-            swap = swap_used * 100 // swap_total if swap_total else 0
-            out["mem"] = ((avail, swap), "доступно %d МБ, swap занят на %d%%" % (avail, swap))
         except (subprocess.TimeoutExpired, OSError, IndexError, KeyError, ValueError):
-            pass
-        if target == "prod":
-            try:
-                _, pem, _ = run(["openssl", "s_client", "-connect", hosts["app"] + ":443", "-servername", hosts["app"]], 15)
-                _, end, _ = run(["openssl", "x509", "-noout", "-enddate"], 5, pem)
-                left = (ssl.cert_time_to_seconds(end.strip().split("=", 1)[1]) - now) // DAY
-                out["cert"] = (int(left), "до конца сертификата %d дн." % left)
-            except (subprocess.TimeoutExpired, OSError, IndexError, ValueError):
-                pass
-        return {"metrics": out}
+            return {"blind": "free не дал ответа"}
+        swap = swap_used * 100 // swap_total if swap_total else 0
+        return {"metrics": {"mem": ((avail, swap), "доступно %d МБ, swap занят на %d%%" % (avail, swap))}}
+
+    def cert():
+        try:
+            _, pem, _ = run(["openssl", "s_client", "-connect", hosts["app"] + ":443", "-servername", hosts["app"]], 15)
+            rc, end, _ = run(["openssl", "x509", "-noout", "-enddate"], 5, pem)
+            left = (ssl.cert_time_to_seconds(end.strip().split("=", 1)[1]) - now) // DAY
+        except (subprocess.TimeoutExpired, OSError, IndexError, ValueError):
+            return {"blind": "openssl не дал срока сертификата"}
+        return {"metrics": {"cert": (int(left), "до конца сертификата %d дн." % left)}}
 
     def backup():
         root = Path(BACKUP_ROOT).expanduser()
@@ -826,36 +846,60 @@ def collect(target, st, now, env_file):
         try:
             rc, out, _ = run(["docker", "exec", pre + "auth-db", "psql", "-U", "algo", "-d", "algo_auth", "-At", "-F", "|", "-c", q], 15)
         except (subprocess.TimeoutExpired, OSError):
-            return {}
+            return {"blind": "psql не ответил в срок"}
         if rc != 0:
-            return {}
+            return {"blind": "psql вернул ошибку"}
         line = out.strip().splitlines()[0] if out.strip() else ""
         p = line.split("|")
-        return {"reconcile": {"started": int(p[0]), "finished": int(p[1]), "status": p[2]} if len(p) == 3 else None}
+        if line and len(p) != 3:
+            return {"blind": "psql вернул непонятную строку"}
+        return {"reconcile": {"started": int(p[0]), "finished": int(p[1]), "status": p[2]} if line else None}
 
     def unsent():
         try:
             rc, out, err = run(["docker", "logs", "--since", "24h", "--tail", "200000", pre + "auth"], 20)
         except (subprocess.TimeoutExpired, OSError):
-            return {}
+            return {"blind": "docker logs не ответил в срок"}
+        if rc != 0:
+            return {"blind": "docker logs вернул ошибку"}
         n = sum(1 for l in (out + err).splitlines() if re.search(r"letter (was not queued|failed)|a letter failed|daily budget of", l))
         return {"unsent": n}
 
+    def answers(results, tasks):
+        """Every started check must answer: -> ({check: why it did not}, the answers of the checks that did)."""
+        blind, got = {}, {}
+        for name in tasks:
+            r, check = results.get(name), name.split(":")[0]
+            if r is None:
+                blind.setdefault(check, "не успела к сроку")
+            elif "error" in r:
+                blind.setdefault(check, "упала: " + r["error"])
+            elif "blind" in r:
+                blind.setdefault(check, r["blind"])
+            else:
+                got[name] = r
+        return blind, got
+
     started = time.time()
-    results = parallel({"inspect": inspect, "external": external, "logs": logs, "system": system}, 35)
-    ins = results.get("inspect", {})
+    first = {"inspect": inspect, "external:cabinet": cabinet, "logs": logs, "disk": disk, "mem": mem}
+    for name, path in (("login", "/login"), ("home", "/"), ("console", "/")):
+        first["external:" + name] = lambda name=name, path=path: page(name, path)
+    if target == "prod":
+        first["cert"] = cert
+    r1 = parallel(first, FIRST_GROUP)
     facts = {"target": target, "levels": {}, "counters": {}, "metrics": {}}
-    for name in ("inspect", "external", "logs", "system"):
-        r = results.get(name, {})
+    blind, got = answers(r1, [n for n in first if n != "inspect"])
+    ins = r1.get("inspect")
+    if ins is None or "error" in ins:
+        ins = {"levels": {"docker": (2, "docker не ответил в срок")}}
+    for r in [ins] + list(got.values()):
         facts["levels"].update(r.get("levels", {}))
         facts["counters"].update(r.get("counters", {}))
         facts["metrics"].update(r.get("metrics", {}))
         if "minutes" in r:
             facts["minutes"] = r["minutes"]
     day_ts = tk(now)
-    second = {}
-    if ins.get("running"):
-        second["nodb"] = lambda: nodb(ins["running"])
+    second = {"nodb:" + s: (lambda s=s: nodb(s)) for s in SERVICES[:4] if pre + s in ins.get("running", [])}
     due_after_5 = target == "prod" and day_ts.hour >= BACKUP_HOUR
     due_morning = target == "prod" and day_ts.hour >= MORNING_HOUR and st.get("morning_day") != day_ts.strftime("%Y-%m-%d")
     if due_after_5:
@@ -863,34 +907,45 @@ def collect(target, st, now, env_file):
         second["reconcile"] = reconcile
     if due_morning:
         second["unsent"] = unsent
-    r2 = parallel(second, max(5.0, 35 - (time.time() - started)))
-    facts["levels"].update(r2.get("nodb", {}).get("levels", {}))
+    r2 = parallel(second, max(1.0, WHOLE_CHECK - (time.time() - started)))
+    for name in second:
+        if name.startswith("nodb:"):
+            r = r2.get(name)
+            facts["levels"].update(r["levels"] if r and "levels" in r else {name: (2, "проверка базы не ответила в срок")})
+    blind2, got2 = answers(r2, [n for n in second if not n.startswith("nodb:")])
+    blind.update(blind2)
+    for check in sorted({n.split(":")[0] for n in list(first) + list(second)} - {"inspect", "nodb", "unsent"}):
+        facts["levels"]["blind:" + check] = (1, "не удалось проверить: " + blind[check]) if check in blind else (0, "проверка отвечает")
     if target == "prod":
         mark = Path("~/algo-watch/mac_pull_ok").expanduser()
         mark_ts = int(mark.stat().st_mtime) if mark.exists() else None
         facts["levels"]["mac"] = judge_mac(mark_ts, st.get("born"), now)
-    b = r2.get("backup")
-    if b and "backup" in b:
+    b = got2.get("backup")
+    if b:
         v = judge_backup(b["backup"])
         if v is not None:
             facts["levels"]["backup"] = v
         facts["cache"] = b["cache"]
-    if "reconcile" in r2:
-        facts["levels"]["reconcile"] = judge_reconcile(r2["reconcile"]["reconcile"], now)
+    if "reconcile" in got2:
+        facts["levels"]["reconcile"] = judge_reconcile(got2["reconcile"]["reconcile"], now)
     if due_morning:
         m = {}
-        if b:
+        if "backup" in blind:
+            m["backup"] = NOT_CHECKED
+        elif b:
             m["backup"] = b.get("last_backup", "")
         if "mac" in facts["levels"]:
             m["mac"] = facts["levels"]["mac"][1]
-        if "reconcile" in facts["levels"]:
+        if "reconcile" in blind:
+            m["reconcile"] = NOT_CHECKED
+        elif "reconcile" in facts["levels"]:
             m["reconcile"] = facts["levels"]["reconcile"][1]
-        if "disk" in facts["metrics"]:
-            m["disk"] = facts["metrics"]["disk"][1]
-        if "mem" in facts["metrics"]:
-            m["mem"] = facts["metrics"]["mem"][1]
-        if "unsent" in r2:
-            m["unsent"] = str(r2["unsent"].get("unsent", "?"))
+        for label in ("disk", "mem"):
+            if label in blind:
+                m[label] = NOT_CHECKED
+            elif label in facts["metrics"]:
+                m[label] = facts["metrics"][label][1]
+        m["unsent"] = str(got2["unsent"]["unsent"]) if "unsent" in got2 else NOT_CHECKED
         facts["morning"] = m
     return facts
 
@@ -944,9 +999,10 @@ def main(argv=None):
             return 1
         return 0
     lock = (home / ("lock-%s" % target)).open("a+")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    if not take_lock(lock, MUTE_WAIT if args.mute is not None else 0):           # a pause waits for the pass in progress, the pass of cron does not
+        if args.mute is not None:
+            print("пауза не поставлена: сторож занят уже %d с, повторить" % MUTE_WAIT, file=sys.stderr)
+            return 1
         lock.seek(0)
         try:
             since = int(lock.read().strip() or now)
@@ -970,8 +1026,11 @@ def main(argv=None):
     st, corrupt = load_state(paths)
     if args.mute is not None:
         st = st or new_state(now)
-        st["mute_until"] = now + min(max(args.mute, 0), 120) * MIN
-        save_state(paths, st)
+        st["mute_until"] = (args.now or int(time.time())) + min(max(args.mute, 0), 120) * MIN     # the clock again: the wait for the lock may have taken a minute
+        if not save_state(paths, st):
+            print("пауза не поставлена: состояние сторожа некуда записать", file=sys.stderr)
+            return 1
+        print("пауза до " + hhmm(st["mute_until"]))
         return 0
     facts = collect(target, st or new_state(now), now, env_file)
     if corrupt:

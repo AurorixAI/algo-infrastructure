@@ -469,5 +469,144 @@ class Words(unittest.TestCase):
         self.assertTrue(mail["subject"].startswith("[stage] "))
 
 
+class FakeRun:
+    """A replacement of W.run for collect(): answers like the machine does; `slow` = {marker of the command: seconds} makes a call hang; `fail` = markers that answer with an error."""
+
+    def __init__(self, slow=None, fail=(), nodb_bad=()):
+        self.slow, self.fail, self.nodb_bad, self.calls = slow or {}, set(fail), set(nodb_bad), []
+
+    def __call__(self, cmd, timeout, text=None):
+        import subprocess
+        line = " ".join(cmd)
+        self.calls.append((line, timeout))
+        for marker, seconds in self.slow.items():
+            if marker in line:
+                time.sleep(seconds)
+        for marker in self.fail:
+            if marker in line:
+                return 1, "", "error"
+        if cmd[:2] == ["docker", "inspect"]:
+            return 0, "".join("/%s|%s-id|running|healthy|0\n" % (n, n) for n in cmd[4:]), ""
+        if cmd[:2] == ["docker", "exec"] and "curl" in cmd:
+            svc = cmd[2].split("-")[-1]
+            return 0, ('{"status":"ok"}\n200' if svc == "content" else "x\n200") if svc not in self.nodb_bad else "x\n503", ""
+        if cmd[:2] == ["docker", "exec"] and "psql" in cmd:
+            return 0, "%d|%d|clean\n" % (T0 - 3 * 3600, T0 - 3 * 3600 + 60), ""
+        if cmd[:2] == ["docker", "logs"]:
+            return 0, "", ""
+        if cmd[0] == "curl":
+            return 0, "401 0.01" if cmd[-1].endswith("/auth/me") else "200 0.05", ""
+        if cmd[0] == "df":
+            return 0, "Filesystem 1 Used Available Capacity Mounted on\n/dev/x 100 40 60 40% /\n", ""
+        if cmd[0] == "free":
+            return 0, "              total used free shared buff/cache available\nMem: 7900 3000 1000 100 3900 3900\nSwap: 2047 985 1062\n", ""
+        if cmd[:2] == ["openssl", "s_client"]:
+            return 0, "-----BEGIN CERTIFICATE-----", ""
+        if cmd[:2] == ["openssl", "x509"]:
+            return 0, "notAfter=Feb 20 00:00:00 2027 GMT", ""
+        raise AssertionError(line)
+
+
+class Collect(unittest.TestCase):
+    """collect() in the process, with a replaced `run` and a temporary HOME: the checks answer, or the watchman says that it is blind."""
+
+    def collect(self, fake, **limits):
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            st = seeded()
+            with mock.patch.dict(os.environ, {"HOME": d}), mock.patch.object(W, "run", fake), mock.patch.object(W, "BACKUP_ROOT", d + "/none"), \
+                    mock.patch.dict(W.__dict__, limits):
+                started = time.time()
+                facts = W.collect("prod", st, T0, "/nonexistent")
+                return facts, time.time() - started
+
+    def test_nodb_of_the_four_services_is_asked_in_parallel_each_its_own(self):
+        facts, spent = self.collect(FakeRun(slow={"exec algo-staging-": 0.4}, nodb_bad=("exam",)))
+        self.assertLess(spent, 1.2)                                       # four calls of 0.4 s one after another would take 1.6 s
+        self.assertEqual({k: v[0] for k, v in facts["levels"].items() if k.startswith("nodb:")},
+                         {"nodb:auth": 0, "nodb:diagnostic": 0, "nodb:exam": 2, "nodb:content": 0})
+
+    def test_nodb_without_an_answer_by_the_deadline_is_an_alarm_for_that_service_only(self):
+        facts, _ = self.collect(FakeRun(slow={"exec algo-staging-diagnostic ": 3}), WHOLE_CHECK=0.6)
+        got = {k: v[0] for k, v in facts["levels"].items() if k.startswith("nodb:")}
+        self.assertEqual(got, {"nodb:auth": 0, "nodb:diagnostic": 2, "nodb:exam": 0, "nodb:content": 0})
+
+    def test_a_check_that_did_not_answer_by_the_deadline_is_blind(self):
+        facts, _ = self.collect(FakeRun(slow={"logs --since 5m": 3, "df -P /": 3}), FIRST_GROUP=0.6)
+        lv = facts["levels"]
+        self.assertEqual(lv["blind:logs"][0], 1)
+        self.assertEqual(lv["blind:logs"][1], "не удалось проверить: не успела к сроку")
+        self.assertEqual(lv["blind:disk"][0], 1)
+        for key in ("blind:external", "blind:mem", "blind:cert", "blind:backup", "blind:reconcile"):
+            self.assertEqual(lv[key][0], 0, key)                          # answered: observed as good, so that the streak can end
+
+    def test_a_check_that_returned_an_error_is_blind(self):
+        facts, _ = self.collect(FakeRun(fail=("logs --since 5m", "psql", "free -m", "x509")))
+        lv = facts["levels"]
+        for key in ("blind:logs", "blind:reconcile", "blind:mem", "blind:cert"):
+            self.assertEqual(lv[key][0], 1, key)
+        self.assertNotIn("reconcile", lv)
+        self.assertNotIn("mem", facts["metrics"])
+        for key in ("blind:disk", "blind:external"):
+            self.assertEqual(lv[key][0], 0, key)
+
+    def test_the_two_groups_and_the_mail_fit_into_the_minute(self):
+        self.assertEqual((W.FIRST_GROUP, W.WHOLE_CHECK, W.MAIL_TIMEOUT), (25, 35, 15))
+        cron = (Path(__file__).resolve().parents[1] / "scripts" / "install_watch.sh").read_text()
+        import re
+        kill = int(re.search(r"timeout -k 5 (\d+) python3", cron).group(1))
+        self.assertLess(W.WHOLE_CHECK + W.MAIL_TIMEOUT, kill)
+        self.assertLessEqual(W.FIRST_GROUP, W.WHOLE_CHECK)
+
+    def test_the_letter_waits_for_the_mail_server_no_longer_than_the_constant(self):
+        from unittest import mock
+        with mock.patch.object(W.smtplib, "SMTP") as smtp:
+            W.send_mail({"host": "127.0.0.1", "port": 1, "from": "a@b.c", "to": "d@e.f", "user": "", "password": ""}, "s", "b")
+        self.assertEqual(smtp.call_args.kwargs["timeout"], W.MAIL_TIMEOUT)
+
+
+class Ops2Words(unittest.TestCase):
+    def test_databases_and_fast_memory_have_plain_names(self):
+        want = {"auth": "кабинета", "diagnostic": "диагностики", "exam": "экзаменов", "content": "банка задач"}
+        for svc, who in want.items():
+            self.assertEqual(W.info_for("svc:%s-db" % svc)[0], "База %s не работает" % who)
+            self.assertEqual(W.info_for("svc:%s-redis" % svc)[0], "Быстрая память %s не работает" % who)
+        for name, sees in W.SVC.values():
+            self.assertNotRegex(name + sees, r"«(auth|diagnostic|exam|content)»|База данных")
+
+    def test_blind_key_has_words_and_a_row(self):
+        title, sees, first, row = W.info_for("blind:logs")
+        self.assertEqual(title, "Сторож не видит: журнал ошибок сайта")
+        self.assertTrue(sees and first and row == "blind")
+
+    def test_the_restored_letter_ends_with_what_it_was_not_with_the_technical_name(self):
+        s = Sim()
+        s.run([1, 1], key="page:login", lvl=(2, "https://app.algolab.me/login: код 502, 0.0 с"))
+        s.run([0, 0], key="page:login")
+        body = s.mails[1][1]["body"]
+        item = body.split("\n\n— сторож")[0]
+        self.assertTrue(item.splitlines()[0].startswith("Восстановлено: «Не открывается вход в приложение»"))
+        self.assertEqual(item.splitlines()[-1], "  Что было: страница не открывается или открывается дольше 10 секунд")
+        self.assertNotIn("Техническое имя", item)
+        self.assertNotIn("502", body)
+
+
+class Ops2State(unittest.TestCase):
+    def test_event_keys_without_waiting_hits_and_older_than_two_days_are_dropped(self):
+        st = seeded()
+        now = T0 + 3 * 86400
+        st["last_run"] = now - 60
+        st["events"] = {"500:/api/a": {"pending": [], "last_sent": now - 2 * 86400 - 1},
+                        "500:/api/b": {"pending": [], "last_sent": now - 86400},
+                        "500:/api/c": {"pending": [[now - 3 * 86400, 1, ""]], "last_sent": now - 5 * 86400}}
+        _, new = W.decide({}, st, now)
+        self.assertEqual(sorted(new["events"]), ["500:/api/b", "500:/api/c"])
+
+    def test_no_parameter_that_nobody_reads(self):
+        import inspect
+        self.assertEqual(list(inspect.signature(W._event).parameters), ["st", "key", "ident", "value", "now"])
+
+
 if __name__ == "__main__":
     unittest.main()

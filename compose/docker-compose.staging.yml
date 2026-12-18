@@ -51,6 +51,7 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
+    mem_limit: 512m
     networks:
       - algo-internal
 
@@ -72,6 +73,7 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
+    mem_limit: 512m
     networks:
       - algo-internal
 
@@ -93,6 +95,7 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
+    mem_limit: 512m
     networks:
       - algo-internal
 
@@ -114,6 +117,7 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
+    mem_limit: 768m
     networks:
       - algo-internal
 
@@ -123,7 +127,7 @@ services:
     image: redis:7-alpine
     container_name: algo-staging-auth-redis
     logging: *default-logging
-    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    command: redis-server --appendonly yes --maxmemory 96mb --maxmemory-policy allkeys-lru
     volumes:
       - auth-redis-data:/data
     healthcheck:
@@ -132,6 +136,7 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
+    mem_limit: 128m
     networks:
       - algo-internal
 
@@ -139,7 +144,7 @@ services:
     image: redis:7-alpine
     container_name: algo-staging-diagnostic-redis
     logging: *default-logging
-    command: redis-server --appendonly yes --maxmemory 128mb --maxmemory-policy allkeys-lru
+    command: redis-server --appendonly yes --maxmemory 96mb --maxmemory-policy allkeys-lru
     volumes:
       - diagnostic-redis-data:/data
     healthcheck:
@@ -148,6 +153,7 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
+    mem_limit: 128m
     networks:
       - algo-internal
 
@@ -155,7 +161,7 @@ services:
     image: redis:7-alpine
     container_name: algo-staging-exam-redis
     logging: *default-logging
-    command: redis-server --appendonly yes --maxmemory 128mb --maxmemory-policy allkeys-lru
+    command: redis-server --appendonly yes --maxmemory 96mb --maxmemory-policy allkeys-lru
     volumes:
       - exam-redis-data:/data
     healthcheck:
@@ -164,6 +170,7 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
+    mem_limit: 128m
     networks:
       - algo-internal
 
@@ -171,7 +178,7 @@ services:
     image: redis:7-alpine
     container_name: algo-staging-content-redis
     logging: *default-logging
-    command: redis-server --appendonly yes --maxmemory 128mb --maxmemory-policy allkeys-lru
+    command: redis-server --appendonly yes --maxmemory 96mb --maxmemory-policy allkeys-lru
     volumes:
       - content-redis-data:/data
     healthcheck:
@@ -180,6 +187,7 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
+    mem_limit: 128m
     networks:
       - algo-internal
 
@@ -261,6 +269,9 @@ services:
     restart: unless-stopped
     # R1-A I5: weight 1024 against 128 of stage on the same machine: when the processor is short, production gets ~8x of stage; nothing is taken when stage is idle
     cpu_shares: 1024
+    # ALGO-68 B2: 1536 MB is the STARTING number; the final one comes from memory.peak under the load run together with the night reconcile (it runs inside this container)
+    mem_limit: 1536m
+    memswap_limit: 1536m
     networks:
       - algo-internal
 
@@ -320,6 +331,8 @@ services:
     restart: unless-stopped
     # R1-A I5: weight 1024 against 128 of stage on the same machine: when the processor is short, production gets ~8x of stage; nothing is taken when stage is idle
     cpu_shares: 1024
+    mem_limit: 768m
+    memswap_limit: 768m
     networks:
       - algo-internal
 
@@ -369,6 +382,7 @@ services:
     cpu_shares: 1024
     cpus: 2.0  # R1-A I5: the PDF render (Chromium + node) must not take more than two of the four cores from the payments of the same machine
     mem_limit: 1536m
+    memswap_limit: 1536m
     networks:
       - algo-internal
 
@@ -417,6 +431,8 @@ services:
     cpu_shares: 1024
     volumes:
       - content-figures:/data/figures
+    mem_limit: 512m
+    memswap_limit: 512m
     networks:
       - algo-internal
 
@@ -460,25 +476,11 @@ services:
     restart: unless-stopped
     # R1-A I5: weight 1024 against 128 of stage on the same machine: when the processor is short, production gets ~8x of stage; nothing is taken when stage is idle
     cpu_shares: 1024
+    mem_limit: 768m
+    memswap_limit: 768m
     networks:
       - algo-internal
-
-  # ── Landing Page ───────────────────────────────────────────────────────────
-
-  landing:
-    build:
-      context: ../../algo-landing
-      dockerfile: Dockerfile
-    container_name: algo-staging-landing
-    logging: *default-logging
-    environment:
-      - NODE_ENV=production
-      - PORT=5000
-      - CONTACT_EMAIL=${CONTACT_EMAIL:-}
-      - RESEND_API_KEY=${RESEND_API_KEY:-}
-    restart: unless-stopped
-    networks:
-      - algo-internal
+  # ALGO-68 B6: no `landing` service here any more: nginx serves the landing from the static folder ~/algo/landing/prod (deploy_landing.sh).
 
   # ── Nginx reverse proxy ────────────────────────────────────────────────────
 
@@ -527,6 +529,8 @@ services:
       - exam-service
       - content-service
     restart: unless-stopped
+    mem_limit: 256m
+    memswap_limit: 256m
     networks:
       - algo-internal
       # Shared network with the preview stack. Only nginx crosses over —

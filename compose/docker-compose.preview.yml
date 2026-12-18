@@ -51,8 +51,9 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
-    mem_limit: 384m
     cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
+    mem_limit: 384m
+    oom_score_adj: 500  # R1 ops: when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production
     networks:
       - algo-internal
 
@@ -74,8 +75,9 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
-    mem_limit: 256m
     cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
+    mem_limit: 256m
+    oom_score_adj: 500  # R1 ops: when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production
     networks:
       - algo-internal
 
@@ -97,8 +99,9 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
-    mem_limit: 256m
     cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
+    mem_limit: 256m
+    oom_score_adj: 500  # R1 ops: when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production
     networks:
       - algo-internal
 
@@ -120,8 +123,9 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
-    mem_limit: 256m
     cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
+    mem_limit: 256m
+    oom_score_adj: 500  # R1 ops: when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production
     networks:
       - algo-internal
 
@@ -131,7 +135,7 @@ services:
     image: redis:7-alpine
     container_name: algo-preview-auth-redis
     logging: *default-logging
-    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    command: redis-server --appendonly yes --maxmemory 48mb --maxmemory-policy allkeys-lru
     volumes:
       - auth-redis-data:/data
     healthcheck:
@@ -140,8 +144,9 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
-    mem_limit: 64m
     cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
+    mem_limit: 64m
+    oom_score_adj: 500  # R1 ops: when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production
     networks:
       - algo-internal
 
@@ -149,7 +154,7 @@ services:
     image: redis:7-alpine
     container_name: algo-preview-diagnostic-redis
     logging: *default-logging
-    command: redis-server --appendonly yes --maxmemory 128mb --maxmemory-policy allkeys-lru
+    command: redis-server --appendonly yes --maxmemory 48mb --maxmemory-policy allkeys-lru
     volumes:
       - diagnostic-redis-data:/data
     healthcheck:
@@ -158,8 +163,9 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
-    mem_limit: 64m
     cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
+    mem_limit: 64m
+    oom_score_adj: 500  # R1 ops: when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production
     networks:
       - algo-internal
 
@@ -167,7 +173,7 @@ services:
     image: redis:7-alpine
     container_name: algo-preview-exam-redis
     logging: *default-logging
-    command: redis-server --appendonly yes --maxmemory 128mb --maxmemory-policy allkeys-lru
+    command: redis-server --appendonly yes --maxmemory 48mb --maxmemory-policy allkeys-lru
     volumes:
       - exam-redis-data:/data
     healthcheck:
@@ -176,8 +182,9 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
-    mem_limit: 64m
     cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
+    mem_limit: 64m
+    oom_score_adj: 500  # R1 ops: when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production
     networks:
       - algo-internal
 
@@ -185,7 +192,7 @@ services:
     image: redis:7-alpine
     container_name: algo-preview-content-redis
     logging: *default-logging
-    command: redis-server --appendonly yes --maxmemory 128mb --maxmemory-policy allkeys-lru
+    command: redis-server --appendonly yes --maxmemory 48mb --maxmemory-policy allkeys-lru
     volumes:
       - content-redis-data:/data
     healthcheck:
@@ -194,8 +201,9 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
-    mem_limit: 64m
     cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
+    mem_limit: 64m
+    oom_score_adj: 500  # R1 ops: when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production
     networks:
       - algo-internal
 
@@ -279,10 +287,11 @@ services:
       retries: 3
       start_period: 40s
     restart: unless-stopped
-    mem_limit: 768m
-    memswap_limit: 768m  # R1-A I5: = mem_limit: a container of stage may not push its memory to the swap shared with production
     cpus: 2.0  # R1-B: two workers must not share one core (was 1.0, 768da1a); a ceiling for stage, builds on the server run outside it
     cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
+    mem_limit: 1536m
+    memswap_limit: 1536m  # R1-A I5: = mem_limit: a container of stage may not push its memory to the swap shared with production
+    oom_score_adj: 500  # R1 ops: when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production
     networks:
       - algo-internal
       - algo-edge
@@ -344,10 +353,11 @@ services:
       retries: 3
       start_period: 20s
     restart: unless-stopped
-    mem_limit: 512m
-    memswap_limit: 512m  # R1-A I5: = mem_limit: a container of stage may not push its memory to the swap shared with production
     cpus: 1.0  # R1-A I5: a ceiling for stage; builds on the server run outside it
     cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
+    mem_limit: 512m
+    memswap_limit: 512m  # R1-A I5: = mem_limit: a container of stage may not push its memory to the swap shared with production
+    oom_score_adj: 500  # R1 ops: when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production
     networks:
       - algo-internal
       - algo-edge
@@ -394,10 +404,11 @@ services:
       retries: 3
       start_period: 20s
     restart: unless-stopped
-    mem_limit: 1536m
-    memswap_limit: 1536m  # R1-A I5: = mem_limit: a container of stage may not push its memory to the swap shared with production
     cpus: 1.5  # R1-A I5: a ceiling for stage; builds on the server run outside it
     cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
+    mem_limit: 1536m
+    memswap_limit: 1536m  # R1-A I5: = mem_limit: a container of stage may not push its memory to the swap shared with production
+    oom_score_adj: 500  # R1 ops: when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production
     networks:
       - algo-internal
       - algo-edge
@@ -445,10 +456,11 @@ services:
       retries: 3
       start_period: 20s
     restart: unless-stopped
-    mem_limit: 512m
-    memswap_limit: 512m  # R1-A I5: = mem_limit: a container of stage may not push its memory to the swap shared with production
     cpus: 0.5  # R1-A I5: a ceiling for stage; builds on the server run outside it
     cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
+    mem_limit: 512m
+    memswap_limit: 512m  # R1-A I5: = mem_limit: a container of stage may not push its memory to the swap shared with production
+    oom_score_adj: 500  # R1 ops: when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production
     networks:
       - algo-internal
       - algo-edge
@@ -491,10 +503,11 @@ services:
       exam-service:
         condition: service_healthy
     restart: unless-stopped
-    mem_limit: 512m
-    memswap_limit: 512m  # R1-A I5: = mem_limit: a container of stage may not push its memory to the swap shared with production
     cpus: 1.0  # R1-A I5: a ceiling for stage; builds on the server run outside it
     cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
+    mem_limit: 512m
+    memswap_limit: 512m  # R1-A I5: = mem_limit: a container of stage may not push its memory to the swap shared with production
+    oom_score_adj: 500  # R1 ops: when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production
     networks:
       - algo-internal
       - algo-edge
@@ -514,6 +527,8 @@ services:
       - RESEND_API_KEY=${RESEND_API_KEY:-}
     restart: unless-stopped
     cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
+    mem_limit: 128m
+    oom_score_adj: 500  # R1 ops: when the whole machine runs out of memory the kernel kills stage first, not the cabinet or the database of production
     networks:
       - algo-internal
       - algo-edge

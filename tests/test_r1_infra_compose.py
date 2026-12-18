@@ -27,7 +27,7 @@ class ExamInit(unittest.TestCase):
 
 # container -> (production: cpu_shares, cpus), (stage: cpus, cpu_shares, memswap = mem_limit)
 PROD = {"auth-service": (1024, None), "diagnostic-service": (1024, None), "exam-service": (1024, 2.0), "content-service": (1024, None), "frontend": (1024, None)}
-STAGE_CPUS = {"auth-service": 1.0, "exam-service": 1.5, "diagnostic-service": 1.0, "content-service": 0.5, "frontend": 1.0}
+STAGE_CPUS = {"auth-service": 2.0, "exam-service": 1.5, "diagnostic-service": 1.0, "content-service": 0.5, "frontend": 1.0}
 
 
 @unittest.skipIf(yaml is None, "PyYAML is not installed")

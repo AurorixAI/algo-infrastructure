@@ -66,9 +66,10 @@ class FlapAndDeath(unittest.TestCase):
         self.assertEqual([t for _, t in s.types()][:3], [["down"], ["up"], ["flap"]])     # m1 down, m3 up, m4 the flicker
         later = [(m, [i["type"] for i in ml["items"]]) for m, ml in s.mails if m > 4]
         self.assertTrue(later and 20 <= later[0][0] <= 31, later)
-        self.assertEqual(later[0][1], ["repeat"])
-        self.assertTrue(s.mails[-1][1]["items"][0]["detail"] or True)
-        self.assertIn("Всё ещё", s.mails[-1][1]["subject"])
+        self.assertEqual(later[0][1], ["down"])                                           # OPS-6 5: a new alarm (hard), not a repeat (soft)
+        self.assertTrue(W._hard(s.mails[-1][1]["items"]))
+        self.assertIn("Не работает", s.mails[-1][1]["subject"])
+        self.assertIn("с 06:20", s.mails[-1][1]["subject"])
 
     def test_02b_the_hour_of_silence_ends_with_still_at_once_when_the_key_is_bad(self):
         s = Sim()
@@ -76,7 +77,8 @@ class FlapAndDeath(unittest.TestCase):
         self.assertEqual([t[0] for _, t in s.types()][:3], ["down", "up", "flap"])
         after = [m for m, _ in s.mails if m > 4]
         self.assertTrue(after and after[0] <= 65, after)                                  # the hour ends at m64: «Всё ещё» at once, not 3 hours later
-        self.assertEqual(s.mails[3][1]["items"][0]["type"], "repeat")
+        self.assertEqual(s.mails[3][1]["items"][0]["type"], "down")                       # OPS-6 5: told as a new alarm (hard)
+        self.assertIn("Не работает", s.mails[3][1]["subject"])
 
 
 # ───────────────────────────────────────────────────────── 3. a half-written copy ──

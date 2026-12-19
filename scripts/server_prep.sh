@@ -184,10 +184,12 @@ for c in $CONTAINERS; do
     echo "$(date -Is) FAIL $c ($db): pg_dump/pg_restore -l failed" >&2; FAIL=1
   fi
 done
-# pictures of the tasks, AFTER the databases (they are already safe on disk): tar to .part, read it back (more than zero files), then rename
+# the sums of the databases FIRST (OPS-6 7): whatever happens to the pictures later, the databases of the night already have their SHA256SUMS
+(cd "$DEST" && ls *.dump >/dev/null 2>&1 && sha256sum *.dump > SHA256SUMS)
+# pictures of the tasks, AFTER the databases (they are already safe on disk): tar to .part (at most 5 minutes: a hanging tar must not hold the night), read it back (more than zero files), then rename
 fig="$DEST/figures.tar"
 rm -f "$fig.part"
-if docker exec "$FIGURES_CONTAINER" tar -C /data/figures -cf - . > "$fig.part" 2>/dev/null; then
+if timeout 300 docker exec "$FIGURES_CONTAINER" tar -C /data/figures -cf - . > "$fig.part" 2>/dev/null; then
   nfiles="$(tar -tf "$fig.part" 2>/dev/null | grep -vc '/$')" || nfiles=0
 else
   nfiles=0
@@ -199,7 +201,7 @@ else
   rm -f "$fig.part"
   echo "$(date -Is) FAIL figures: tar of $FIGURES_CONTAINER:/data/figures failed or holds no files (the databases are fine)" >&2; FAIL=1
 fi
-(cd "$DEST" && ls *.dump >/dev/null 2>&1 && sha256sum *.dump $([[ -f figures.tar ]] && echo figures.tar) > SHA256SUMS)
+[[ -f "$fig" && -f "$DEST/SHA256SUMS" ]] && (cd "$DEST" && sha256sum figures.tar >> SHA256SUMS)       # the pictures are added after, never instead
 if [[ $FAIL -ne 0 ]]; then
   echo "$(date -Is) BACKUP FAILED (see above); retention skipped" >&2
   exit 1

@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # ALGO-69 (READY-1, C): a real restore of the 4 production databases from the nightly copy on the Mac, no servers.
 #
-#   scripts/restore_check.sh [--copy YYYYMMDD] [--keep] [--wait-queue SECONDS] [--report FILE]
+#   scripts/restore_check.sh --prod-auth HEAD --prod-exam HEAD --rel-auth HEAD --rel-exam HEAD [--copy YYYYMMDD] [--keep] [--wait-queue SECONDS | --now] [--report FILE]
+#   The heads are PARAMETERS (not code).  Now: --prod-auth 5954b77 --prod-exam f6c13cc --rel-auth 2b121865 --rel-exam 1f84e32
+#   Exit code: 0 only when there are no discrepancies; 1 discrepancies (or a damaged copy); 2 not checked (busy queue, no such copy, docker did not start).
+#   --now: do not look at the queue of the other runs at all (the lead's explicit key); --wait-queue SECONDS waits for two quiet minutes.
 #
 # Source: ~/algolab-backups/.mirror/<day> (the newest full copy if --copy is not given; mounted READ-ONLY, never changed).
 # Temporary Postgres 15-alpine in a docker network with --internal and NO published ports; mail is off (SMTP_* empty, MAIL_STAGE_MODE=true), keys are invented.
@@ -25,19 +28,26 @@ OWN="$WORK/own.txt"
 COPY=""
 KEEP=0
 WAIT=0
+NOW=0
 REPORT=""
+HEADS=()
 TREES="${RESTORE_CHECK_TREES:-$(cd "$INFRA/.." && pwd)}"
 
-usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --copy) COPY="${2:-}"; shift 2 ;;
     --keep) KEEP=1; shift ;;
     --wait-queue) WAIT="${2:-0}"; shift 2 ;;
+    --now) NOW=1; shift ;;
+    --prod-auth|--prod-exam|--rel-auth|--rel-exam) [ -n "${2:-}" ] || { echo "$1 needs a value (head of the code)" >&2; exit 2; }; HEADS+=("$1" "$2"); shift 2 ;;
     --report) REPORT="${2:-}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
+done
+for h in --prod-auth --prod-exam --rel-auth --rel-exam; do
+  case " ${HEADS[*]:-} " in *" $h "*) ;; *) echo "the head $h is not given: the heads of prod and of the release are parameters, see --help" >&2; usage >&2; exit 2 ;; esac
 done
 [ -n "$REPORT" ] || REPORT="$WORK/RESTORE_REPORT.md"
 
@@ -77,7 +87,7 @@ trap cleanup EXIT INT TERM
 
 INFRA_HEAD="$(git -C "$INFRA" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 python3 -I "$HERE/restore_check_lib.py" --name "$NAME" --own "$OWN" --work "$WORK" --copy "$COPY" --trees "$TREES" --mirror "${RESTORE_CHECK_MIRROR:-$HOME/algolab-backups/.mirror}" --report "$REPORT" \
-  --infra-head "$INFRA_HEAD" --wait-queue "$WAIT" $([ "$KEEP" = 1 ] && echo --keep)
+  --infra-head "$INFRA_HEAD" --wait-queue "$WAIT" "${HEADS[@]}" $([ "$KEEP" = 1 ] && echo --keep) $([ "$NOW" = 1 ] && echo --now)
 code=$?
-[ "$code" -eq 0 ] && echo "report: $REPORT"
+[ -f "$REPORT" ] && echo "report: $REPORT (exit code $code)"
 exit "$code"

@@ -617,7 +617,7 @@ class FlapEnd(unittest.TestCase):
         self.assertEqual([t for _, t in s.types()][:3], [["down"], ["up"], ["flap"]])
         later = [m for m, ml in s.mails if m > 4]
         self.assertEqual(later[0], 16, later[:2])                                  # m8..m16: nine looks, eight minutes; before: m17
-        self.assertEqual([i["type"] for i in s.mails[-1][1]["items"]], ["repeat"])
+        self.assertEqual([i["type"] for i in s.mails[-1][1]["items"]], ["down"])     # OPS-6 5: a new alarm (hard), not a repeat
 
     def test_18b_a_flicker_inside_the_eight_minutes_keeps_the_silence(self):
         s = T.Sim()

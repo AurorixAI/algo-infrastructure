@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import restore_check_lib as lib  # noqa: E402
 
+HEADS = ["--prod-auth", "5954b77", "--prod-exam", "f6c13cc", "--rel-auth", "2b121865", "--rel-exam", "1f84e32"]     # OPS-6 8: parameters, not code
 TOC = """;
 ; Archive created at 2026-12-18 03:30:01 +05
 215; 1259 16401 TABLE public students algo
@@ -147,7 +148,7 @@ class Script(unittest.TestCase):
         self.tmp.cleanup()
 
     def run_script(self, *args):
-        return subprocess.run(["bash", str(ROOT / "scripts" / "restore_check.sh"), *args, "--report", str(self.t / "r.md")], env=self.env, capture_output=True, text=True, timeout=60)
+        return subprocess.run(["bash", str(ROOT / "scripts" / "restore_check.sh"), *HEADS, *args, "--report", str(self.t / "r.md")], env=self.env, capture_output=True, text=True, timeout=60)
 
     def log(self):
         return (self.t / "log.txt").read_text().splitlines()

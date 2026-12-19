@@ -53,6 +53,7 @@ REPEAT = {2: 3 * HOUR, 1: DAY}                          # a standing alarm is re
 EVENT_GAP = {"500": DAY, "gap": 0}                       # an event key is told at most once per 3 hours (the 500 of a path - once a day; a gap of the watchman at once)
 FLAP_FLIPS, FLAP_WINDOW, FLAP_SILENCE = 3, HOUR, HOUR
 LIMIT_HOUR, LIMIT_DAY, LIMIT_SOFT, LIMIT_SOFT_DAY = 10, 40, 6, 25   # letters an hour / a day on the whole; of them no more than 6 an hour and 25 a day that are not a NEW alarm
+ALARM_RESERVE = 10                                      # of the letters of a day the last so many are kept for a NEW alarm: the soft letters (recoveries, repeats, blinking) stop before the limit
 PART_FRESH = 2 * HOUR                                   # a `.part` of today younger than this is a copy still running
 GAP_SECONDS = 5 * MIN
 MORNING_HOUR, BACKUP_HOUR = 9, 5
@@ -459,8 +460,12 @@ def decide(facts, state, now):
         if k["flap_until"]:
             if now >= k["flap_until"] or _all_bad(k, now):
                 k["flap_until"], k["last_mail"] = 0, 0    # the silence is over, or the key is bad for 10 minutes without a break: a standing failure is told at once
+                if k["actual"] > 0:                       # OPS-6 5: and as a NEW alarm (hard), not as a repeat: the soft limits are spent by the letters of the blinking
+                    k["reported"], k["rsince"] = 0, None
             else:
                 continue
+        if k["actual"] > 0 and k["flips"] and _all_bad(k, now):
+            k["flips"] = []                               # OPS-6 5: bad without a break for eight minutes - not a flicker any more: the next letter is an alarm (hard), not «blinking» (soft)
         a, r = k["actual"], k["reported"]
         if len(k["flips"]) >= FLAP_FLIPS and a != r:
             items.append({"type": "flap", "key": key, "level": a, "since": k["since"], "detail": k["detail"]})
@@ -483,6 +488,7 @@ def decide(facts, state, now):
     st["sent"] = [t for t in st["sent"] if now - t < DAY]
     st["soft"] = [t for t in st["soft"] if now - t < DAY]
     mail = None
+    st["retry_at"] = min(st["retry_at"], now + RETRY_UNCLEAR)         # OPS-6 6: the clock jumped ahead - the saved moment is not further than one retry from now
     if now < st["retry_at"]:
         return None, st                                   # a send of unclear outcome was made: the same letter is not repeated at once
     if morning:
@@ -490,7 +496,7 @@ def decide(facts, state, now):
         mail = {"kind": "morning", "subject": subject, "body": body, "items": items, "day": today}
     elif items and now >= st["mute_until"]:
         soft_ok = sum(1 for t in st["soft"] if now - t < HOUR) < LIMIT_SOFT and len(st["soft"]) < LIMIT_SOFT_DAY
-        if sum(1 for t in st["sent"] if now - t < HOUR) < LIMIT_HOUR and len(st["sent"]) < LIMIT_DAY and (_hard(items) or soft_ok):
+        if sum(1 for t in st["sent"] if now - t < HOUR) < LIMIT_HOUR and len(st["sent"]) < LIMIT_DAY and (_hard(items) or (soft_ok and len(st["sent"]) < LIMIT_DAY - ALARM_RESERVE)):
             subject, body = render_alert(items, st, now, facts.get("target", "prod"))
             mail = {"kind": "alert", "subject": subject, "body": body, "items": items}
     return mail, st

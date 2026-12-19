@@ -36,8 +36,21 @@ DBS = (
     ("exam", "algo_exam", "algo-staging-exam-db.dump"),
     ("content", "algo_content", "algo-staging-content-db.dump"),
 )
-PROD_HEADS = {"auth": "5954b77", "exam": "f6c13cc"}
-RELEASE_HEADS = {"auth": "2b121865", "exam": "1f84e32"}
+PROD_HEADS: Dict[str, str] = {}                                 # OPS-6 8: filled from --prod-auth / --prod-exam (the heads of prod and of the release are parameters, never code)
+RELEASE_HEADS: Dict[str, str] = {}                              # ... from --rel-auth / --rel-exam
+COPY_MAX_HOURS = 30                                             # OPS-6 1: a copy older than this (from NOW, not from its own newest row) is a discrepancy
+HALVED = 0.5                                                    # OPS-6 3: a table that lost this share of the rows of the previous copy (or more) is a discrepancy
+KEY_TABLES = {"algo_auth": ("organizations", "users", "students"), "algo_content": ("tasks_master",)}   # an empty key table is a discrepancy whatever the previous copy says
+EXIT_OK, EXIT_DISCREPANCIES, EXIT_NOT_CHECKED = 0, 1, 2
+ERRORS_FILE = "pg_errors_full.txt"                              # next to the report, rights 600 (OPS-6 4): the full text of the errors lives only there
+
+
+class NotChecked(Exception):
+    """The run could not check: exit code 2, never «all good»."""
+
+
+class Damaged(Exception):
+    """The copy is damaged (sums do not match): a discrepancy that stops the run, exit code 1."""
 FRESH_HOURS = 48                                                # a database whose newest row is older than this is named in the report (it may simply be quiet)
 FUTURE_SECONDS = 3600                                           # a row newer than the dump by more than this is a defect of the copy
 
@@ -52,6 +65,100 @@ TOC_TYPES = sorted([
 def queue_busy(container_names: Iterable[str]) -> List[str]:
     """Names of the containers of the other runs that forbid starting docker now."""
     return sorted(n for n in container_names if any(n.startswith(p) for p in QUEUE_PREFIXES))
+
+
+SQLSTATE_BY_PHRASE = (
+    ("duplicate key value violates unique constraint", "23505"), ("UniqueViolation", "23505"),
+    ("violates foreign key constraint", "23503"), ("ForeignKeyViolation", "23503"),
+    ("violates not-null constraint", "23502"), ("NotNullViolation", "23502"),
+    ("violates check constraint", "23514"), ("CheckViolation", "23514"),
+    ("invalid input syntax", "22P02"), ("InvalidTextRepresentation", "22P02"),
+    ("value too long", "22001"), ("out of range", "22003"),
+    ("does not exist", "42704"), ("UndefinedTable", "42P01"), ("already exists", "42P07"), ("DuplicateTable", "42P07"),
+    ("syntax error", "42601"), ("permission denied", "42501"),
+)
+
+
+def pg_error_summary(text: str) -> str:
+    """OPS-6 4: from an error of Postgres (or of a tool above it) ONLY the code of the error and the name of the table / constraint; never ``DETAIL``, ``CONTEXT``,
+    ``COPY ..., line`` or a value from the message (a value may be a phone).  Anything not recognised is not shown at all."""
+    code = next((c for phrase, c in SQLSTATE_BY_PHRASE if phrase in text), None)
+    m = re.search(r"SQLSTATE[\s:=\[]*([0-9A-Z]{5})", text)
+    code = m.group(1) if m else code
+    ident = r'"([A-Za-z_][A-Za-z0-9_.$]*)"'
+    constraint = re.search(r"constraint " + ident, text)
+    table = re.search(r"for table " + ident, text) or re.search(r"(?:of|on) relation " + ident, text) or re.search(r"(?:relation|table) " + ident, text) \
+        or re.search(r"Command was: (?:COPY|INSERT INTO|ALTER TABLE(?: ONLY)?|CREATE TABLE) ([A-Za-z_][A-Za-z0-9_.]*)", text)
+    parts = [f"код {code}" if code else "код не распознан"]
+    if table:
+        parts.append(f"таблица {table.group(1)}")
+    if constraint:
+        parts.append(f"ограничение {constraint.group(1)}")
+    return ", ".join(parts)
+
+
+def sums_names_rows(names: Sequence[str]) -> List[Dict[str, str]]:
+    """OPS-6 2: SHA256SUMS must NAME all four databases: «1 of 1» and «0 of 0» are not a proof."""
+    have = {n.strip().lstrip("*") for n in names}
+    return [row(f"SHA256SUMS: {fname}", "строка с суммой есть", "нет", "сумма базы не названа в SHA256SUMS: целость файла не проверена") for _s, _d, fname in DBS if fname not in have]
+
+
+def previous_rows_compare(cur: Dict[str, int], prev: Dict[str, int]) -> List[Dict[str, str]]:
+    """OPS-6 3: a dump is not judged by itself alone.  A table that was not empty in the previous copy and is empty now, or lost HALVED (50 %) of its rows or more."""
+    out: List[Dict[str, str]] = []
+    for table in sorted(prev):
+        was, now = prev[table], cur.get(table, 0)
+        if was <= 0:
+            continue
+        if now == 0:
+            out.append(row(f"rows {table} against the previous copy", was, 0, "таблица была непустой, стала пустой"))
+        elif (was - now) / was >= HALVED:
+            out.append(row(f"rows {table} against the previous copy", was, now, f"строк стало меньше на {100 * (was - now) / was:.0f} % (порог {HALVED * 100:.0f} %)"))
+    return out
+
+
+def key_tables_rows(db: str, actual: Dict[str, int]) -> List[Dict[str, str]]:
+    """OPS-6 3: the key tables (organizations, users, students, tasks_master) are never empty in a copy of a working system."""
+    out: List[Dict[str, str]] = []
+    for t in KEY_TABLES.get(db, ()):
+        n = actual.get(f"public.{t}")
+        if n is None:
+            out.append(row(f"key table {t}", "есть и непуста", "нет в базе", "ключевой таблицы нет"))
+        elif n == 0:
+            out.append(row(f"key table {t}", "есть строки", 0, "ключевая таблица пуста"))
+    return out
+
+
+def copy_days(mirror: Path) -> List[str]:
+    return sorted(p.name for p in mirror.iterdir() if p.is_dir() and re.fullmatch(r"\d{8}", p.name))
+
+
+def copy_missing(folder: Path) -> List[str]:
+    return [f for f in ["SHA256SUMS"] + [f for _s, _d, f in DBS] if not (folder / f).is_file()]
+
+
+def choose_copy(mirror: Path, want: str) -> Tuple[str, Optional[str], List[Dict[str, str]]]:
+    """OPS-6 1: -> (day to restore, the previous full day | None, discrepancies).  A named day that does not exist is NotChecked; the newest folder that is not full is a
+    discrepancy (and the older full one is checked), never a silent fall back."""
+    days = copy_days(mirror)
+    out: List[Dict[str, str]] = []
+    if want:
+        if want not in days:
+            raise NotChecked(f"копии {want} нет в {mirror}")
+        gone = copy_missing(mirror / want)
+        if gone:
+            raise NotChecked(f"копия {want} неполная: нет {', '.join(gone)}")
+        chosen = want
+    else:
+        if not days:
+            raise NotChecked(f"в {mirror} нет ни одной копии")
+        chosen = next((d for d in reversed(days) if not copy_missing(mirror / d)), "")
+        if not chosen:
+            raise NotChecked(f"в {mirror} нет ни одной полной копии")
+        if days[-1] != chosen:
+            out.append(row("newest folder of the copy", "четыре базы и SHA256SUMS", f"{days[-1]}: нет {', '.join(copy_missing(mirror / days[-1]))}", f"новейшая папка неполная; проверена более старая полная {chosen}"))
+    prev = next((d for d in reversed(days) if d < chosen and not copy_missing(mirror / d)), None)
+    return chosen, prev, out
 
 
 def parse_toc(text: str) -> List[Tuple[str, str, str]]:
@@ -171,9 +278,20 @@ TASHKENT = timezone(timedelta(hours=5))                         # the report nam
 RECONCILE_MAX_HOURS = 26                                        # the money reconcile writes a row every night (03:45): older than this before the copy = the copy or the night job is stale
 
 
-def freshness_reconcile(started_epoch: Optional[float], dump_epoch: float) -> Tuple[str, Optional[float], List[Dict[str, str]]]:
+def freshness_reconcile(started_epoch: Optional[float], dump_epoch: float, now_epoch: Optional[float] = None) -> Tuple[str, Optional[float], List[Dict[str, str]]]:
     """OPS-5: freshness of the auth copy by the LAST nightly money reconcile (``money_reconcile_runs.started_at``), not by ``created_at`` (a quiet database proves nothing).
+    OPS-6 1: with ``now_epoch`` the age of the copy itself is counted from NOW: older than COPY_MAX_HOURS is a discrepancy.
     -> (text, hours between the reconcile and the dump | None, discrepancies)."""
+    text, gap, bad = _freshness_reconcile(started_epoch, dump_epoch)
+    if now_epoch is not None:
+        age = (now_epoch - dump_epoch) / 3600.0
+        if age > COPY_MAX_HOURS:
+            bad = bad + [row("возраст копии", f"не старше {COPY_MAX_HOURS} ч от сейчас", f"{age:.1f} ч", "копия устарела: ночная копия не приехала или не снялась")]
+            text += f"; копия снята {age:.1f} ч назад"
+    return text, gap, bad
+
+
+def _freshness_reconcile(started_epoch: Optional[float], dump_epoch: float) -> Tuple[str, Optional[float], List[Dict[str, str]]]:
     if started_epoch is None:
         return "в таблице сверки денег нет записей", None, [row("свежесть auth", f"сверка не старше {RECONCILE_MAX_HOURS} ч до снятия", "записей нет", "money_reconcile_runs пуста: свежесть копии нечем подтвердить")]
     gap = (dump_epoch - started_epoch) / 3600.0
@@ -276,6 +394,12 @@ def render_report(res: Dict) -> str:
     a("")
     a("## 1. Копия и среда")
     a(f"- Копия: `~/algolab-backups/.mirror/{res['copy']}`, сумм по `SHA256SUMS`: {res['sha_ok']} из {res['sha_total']} совпали. Время снятия: {res['dump_time']} (по времени файлов).")
+    age = res.get("age_hours")
+    a(f"- Возраст копии от момента прогона: {age:.1f} ч (предел {COPY_MAX_HOURS} ч)." if age is not None else "- Возраст копии не определён.")
+    a(f"- Прошлая копия для сравнения строк: `{res['prev_copy']}` (дамп читается, не восстанавливается)." if res.get("prev_copy") else "- Прошлой копии нет: строки с прошлой копией не сравнивались.")
+    heads = res.get("heads")
+    if heads:
+        a(f"- Головы: прод auth `{heads['prod_auth']}`, exam `{heads['prod_exam']}`; выпуск auth `{heads['rel_auth']}`, exam `{heads['rel_exam']}` (заданы параметрами запуска).")
     a(f"- Postgres: `{res['pg_version']}`; контейнер `{res['name']}`, сеть `--internal`, портов наружу нет; почта выключена (`SMTP_*` пусто, `MAIL_STAGE_MODE=true`), `EXAM_RELEASE_SWEEP_SECONDS=0`, ключи выдуманные.")
     a(f"- Потеря данных при худшем случае — до 24 часов (копия раз в сутки в 03:30); свежесть auth: {res['fresh'].get('auth', '-')}.")
     a("")
@@ -341,6 +465,7 @@ class Run:
         self.work.mkdir(parents=True, exist_ok=True)
         self.t0 = time.time()
         self.recent_sizes: Dict[str, List[Tuple[str, int]]] = {}
+        self.prev_folder: Optional[Path] = None
         self.result: Dict = {"discrepancies": [], "live": [], "migrations": [], "money": [], "pay_tails": [], "dbs": [], "fresh": {}, "not_proven": []}
 
     # -- own.txt (the bash trap reads it)
@@ -348,10 +473,20 @@ class Run:
         with open(self.a.own, "a", encoding="utf-8") as f:
             f.write(f"{kind}\t{name}\t{extra}\n")
 
+    def full_error(self, where: str, text: str) -> str:
+        """OPS-6 4: the whole text of an error goes ONLY to a file next to the report (rights 600); the caller gets the safe summary (code, table, constraint) and the path."""
+        path = Path(self.a.report).parent / ERRORS_FILE if getattr(self.a, "report", "") else self.work / ERRORS_FILE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(f"--- {where}\n{text}\n")
+        os.chmod(str(path), 0o600)
+        return f"{pg_error_summary(text)}; полный текст — {path} (права 600)"
+
     def docker(self, *args: str, timeout: int = 600, input_text: Optional[str] = None, check: bool = False) -> subprocess.CompletedProcess:
         p = subprocess.run([DOCKER, *args], capture_output=True, text=True, timeout=timeout, input=input_text)
         if check and p.returncode != 0:
-            raise RuntimeError(f"docker {args[0]} failed ({p.returncode}): {(p.stderr or p.stdout)[-300:]}")
+            raise RuntimeError(f"docker {args[0]} failed ({p.returncode}): {self.full_error('docker ' + ' '.join(a for a in args[:2] if not a.startswith('-')), (p.stderr or '') + (p.stdout or ''))}")
         return p
 
     def psql(self, db: str, sql: str, timeout: int = 300) -> str:
@@ -363,6 +498,9 @@ class Run:
 
     # -- steps
     def preflight(self) -> None:
+        if getattr(self.a, "now", False):                     # OPS-6 9: the lead's explicit key: the queue is not waited for (the run is small: 4 bases, a few minutes)
+            print("очередь тестов не проверялась: ключ --now (ответственность на запускающем)")
+            return
         deadline = time.time() + self.a.wait_queue
         quiet_since: Optional[float] = None
         while True:
@@ -376,15 +514,17 @@ class Run:
             else:
                 quiet_since = None
             if now > deadline:
-                raise SystemExit(f"docker is busy with other runs ({', '.join(busy) or 'waiting for two quiet minutes'}); nothing was started")
+                raise NotChecked(f"docker is busy with other runs ({', '.join(busy) or 'waiting for two quiet minutes'}); nothing was started")
             time.sleep(5)
 
     def checksums(self, folder: Path) -> None:
         lines = [l for l in (folder / "SHA256SUMS").read_text(encoding="utf-8").splitlines() if l.strip()]
         ok = 0
+        names: List[str] = []
         for l in lines:
             digest, fname = l.split(None, 1)
             fname = fname.strip().lstrip("*")
+            names.append(fname)
             h = hashlib.sha256()
             with open(folder / fname, "rb") as f:
                 for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -394,21 +534,25 @@ class Run:
             else:
                 self.result["discrepancies"].append(row(f"sha256 {fname}", digest[:12], h.hexdigest()[:12], "the file of the copy does not match SHA256SUMS"))
         self.result["sha_ok"], self.result["sha_total"] = ok, len(lines)
+        self.result["discrepancies"] += sums_names_rows(names)
         if ok != len(lines):
-            raise SystemExit("SHA256SUMS does not match: the copy is damaged, nothing was restored")
+            raise Damaged("SHA256SUMS does not match: the copy is damaged, nothing was restored")
 
     def start_postgres(self, folder: Path) -> None:
-        self.docker("network", "create", "--internal", self.net, check=True); self.own("network", self.net)
-        self.docker("volume", "create", self.vol, check=True); self.own("volume", self.vol)
-        self.docker("run", "-d", "--name", self.name, "--network", self.net, "--memory", "2g", "--cpus", "2", "-v", f"{self.vol}:/var/lib/postgresql/data",
-                    "-v", f"{folder}:/dumps:ro", "-e", "POSTGRES_USER=algo", "-e", f"POSTGRES_PASSWORD={self.pw}", PG_IMAGE, check=True)
+        self.own("network", self.net)                         # OPS-6 8: the name goes into the list BEFORE the object is created (a run killed in between leaves nothing unnamed)
+        self.docker("network", "create", "--internal", self.net, check=True)
+        self.own("volume", self.vol)
+        self.docker("volume", "create", self.vol, check=True)
         self.own("container", self.name)
+        prev = ["-v", f"{self.prev_folder}:/prev:ro"] if self.prev_folder else []
+        self.docker("run", "-d", "--name", self.name, "--network", self.net, "--memory", "2g", "--cpus", "2", "-v", f"{self.vol}:/var/lib/postgresql/data",
+                    "-v", f"{folder}:/dumps:ro", *prev, "-e", "POSTGRES_USER=algo", "-e", f"POSTGRES_PASSWORD={self.pw}", PG_IMAGE, check=True)
         for _ in range(60):
             if self.docker("exec", self.name, "pg_isready", "-h", "127.0.0.1", "-U", "algo", timeout=30).returncode == 0:
                 break
             time.sleep(POLL)
         else:
-            raise SystemExit("postgres did not start in 2 minutes")
+            raise NotChecked("postgres did not start in 2 minutes")
         self.result["pg_version"] = self.psql("postgres", "show server_version").strip()
         self.result["pg_version"] = f"{PG_IMAGE} (PostgreSQL {self.result['pg_version']})"
 
@@ -421,7 +565,7 @@ class Run:
             secs = time.time() - t
             total += secs
             if p.returncode != 0:
-                self.result["discrepancies"].append(row(f"restore {db}", "exit 0", p.returncode, (p.stderr or "")[-200:].replace("\n", " ")))
+                self.result["discrepancies"].append(row(f"restore {db}", "exit 0", p.returncode, self.full_error(f"pg_restore {db}", (p.stderr or "") + (p.stdout or ""))))
             self.result["dbs"].append({"short": short, "db": db, "file": fname, "size": (folder / fname).stat().st_size, "seconds": secs, "tables": 0, "rows": 0, "issues": 0, "indexes": 0, "constraints": 0, "sequences": 0})
         self.result["total_seconds"] = total
 
@@ -448,6 +592,15 @@ class Run:
                     actual[name] = int(n)
             toc_data = {f"{s}.{n}" for t, s, n in toc if t == "TABLE DATA"}
             issues = compare_counts(copies, toc_data, actual)
+            issues += key_tables_rows(db, actual)
+            if self.prev_folder:                              # OPS-6 3: the rows of the previous copy: its dump is READ (pg_restore -a -f -), nothing is restored from it
+                pp = subprocess.Popen([DOCKER, "exec", self.name, "pg_restore", "-a", "-f", "-", f"/prev/{fname}"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+                prev_rows, _sv = parse_sql_stream(pp.stdout)  # type: ignore[arg-type]
+                err = pp.stderr.read() if pp.stderr else ""
+                if pp.wait(timeout=600) != 0:
+                    issues.append(row(f"previous copy {self.prev_folder.name}: {fname}", "читается", "не читается", self.full_error(f"pg_restore -a prev {fname}", err)))
+                else:
+                    issues += previous_rows_compare(actual, prev_rows)
             idx = {l for l in self.psql(db, "select schemaname||'.'||indexname from pg_indexes where schemaname not in ('pg_catalog','information_schema')").splitlines() if l}
             cons = {}
             for l in self.psql(db, "select n.nspname||'.'||c.conname||'|'||c.contype::text from pg_constraint c join pg_namespace n on n.oid=c.connamespace where n.nspname not in ('pg_catalog','information_schema') and c.conrelid<>0").splitlines():
@@ -463,7 +616,7 @@ class Run:
             # freshness: auth by the last nightly money reconcile (a fact of the night); the others: size and the newest created_at as a reference (OPS-5)
             if d["short"] == "auth":
                 line = self.psql(db, "select coalesce(extract(epoch from max(started_at at time zone 'UTC'))::bigint::text, '') from money_reconcile_runs where status <> 'rebaselined'").strip()
-                text, _gap, bad = freshness_reconcile(float(line) if line else None, dump_epoch)
+                text, _gap, bad = freshness_reconcile(float(line) if line else None, dump_epoch, time.time())
             else:
                 cols = [l for l in self.psql(db, "select table_schema||'.'||table_name from information_schema.columns where column_name='created_at' and table_schema not in ('pg_catalog','information_schema')").splitlines() if l]
                 newest, where = None, ""
@@ -482,12 +635,13 @@ class Run:
     # -- images and applications
     def worktree(self, repo: Path, commit: str, tag: str) -> Path:
         path = self.work / f"wt-{tag}"
+        self.own("worktree", str(path), str(repo))            # OPS-6 8: before it is added
         subprocess.run(["git", "-C", str(repo), "worktree", "add", "--detach", str(path), commit], check=True, capture_output=True, text=True, timeout=120)
-        self.own("worktree", str(path), str(repo))
         return path
 
     def build(self, kind: str, path: Path, tag: str) -> str:
         image = f"{self.name}-{tag}"
+        self.own("image", image)                              # OPS-6 8: before the build
         if kind == "auth":
             self.docker("build", "-t", image, "--target", "production", str(path), timeout=1800, check=True)
         else:
@@ -498,7 +652,6 @@ class Run:
                 "COPY requirements.txt .\nRUN pip install --no-cache-dir -r requirements.txt\nCOPY . .\n"
                 "ENV MALLOC_ARENA_MAX=2\nCMD [\"uvicorn\", \"src.main:app\", \"--host\", \"0.0.0.0\", \"--port\", \"8003\", \"--workers\", \"2\"]\n", encoding="utf-8")
             self.docker("build", "-t", image, "-f", str(df), str(path), timeout=1800, check=True)
-        self.own("image", image)
         return image
 
     def env(self, kind: str, db: str, auth_host: str = "") -> List[str]:
@@ -522,8 +675,8 @@ class Run:
     def start_app(self, kind: str, image: str, db: str, suffix: str, auth_host: str = "") -> Tuple[str, float]:
         cname = f"{self.name}-{suffix}"
         t = time.time()
+        self.own("container", cname)                          # OPS-6 8: before the start
         self.docker("run", "-d", "--name", cname, "--network", self.net, "--memory", "1g", *self.env(kind, db, auth_host), image, check=True)
-        self.own("container", cname)
         port = "8000" if kind == "auth" else "8003"
         for _ in range(90):
             p = self.docker("exec", cname, "curl", "-sS", "-m", "5", "-o", "/dev/null", "-w", "%{http_code}", f"http://localhost:{port}/health/ready", timeout=30)
@@ -531,7 +684,7 @@ class Run:
                 return cname, time.time() - t
             time.sleep(POLL)
         logs = self.docker("logs", "--tail", "15", cname, timeout=30)
-        raise RuntimeError(f"{suffix} did not become ready in 3 minutes: {(logs.stdout + logs.stderr)[-300:]}")
+        raise RuntimeError(f"{suffix} did not become ready in 3 minutes: {self.full_error(suffix + ' logs', logs.stdout + logs.stderr)}")
 
     def reconcile(self, cname: str, db: str, where: str, version: str) -> None:
         centres = int(self.psql(db, "select count(*) from organizations where status='active'").strip() or 0)
@@ -562,7 +715,8 @@ class Run:
                "exam-prod": self.worktree(exam_repo, PROD_HEADS["exam"], "exam-prod"), "exam-rel": self.worktree(exam_repo, RELEASE_HEADS["exam"], "exam-rel")}
         img = {"auth-prod": self.build("auth", wts["auth-prod"], "auth-prod"), "auth-rel": self.build("auth", wts["auth-rel"], "auth-rel"),
                "exam-prod": self.build("exam", wts["exam-prod"], "exam-prod"), "exam-rel": self.build("exam", wts["exam-rel"], "exam-rel")}
-        self.docker("run", "-d", "--name", f"{self.name}-redis", "--network", self.net, REDIS_IMAGE, check=True); self.own("container", f"{self.name}-redis")
+        self.own("container", f"{self.name}-redis")
+        self.docker("run", "-d", "--name", f"{self.name}-redis", "--network", self.net, REDIS_IMAGE, check=True)
         # a separate copy for the release (template copy: the restored bases are not touched by the migrations)
         self.psql("postgres", "create database algo_auth_rel template algo_auth")
         self.psql("postgres", "create database algo_exam_rel template algo_exam")
@@ -572,7 +726,7 @@ class Run:
             self.psql("postgres", f"create database {ref}")
             secs, p = self.alembic(kind, img[f"{kind}-prod"], ref, "upgrade", "head")
             if p.returncode != 0:
-                r["discrepancies"].append(row(f"[{kind}] migrations of prod on an empty database", "exit 0", p.returncode, (p.stderr or p.stdout)[-200:].replace("\n", " ")))
+                r["discrepancies"].append(row(f"[{kind}] migrations of prod on an empty database", "exit 0", p.returncode, self.full_error(f"alembic {kind} prod", (p.stderr or "") + (p.stdout or ""))))
                 continue
             bad = compare_schemas(kind, self.schema(f"algo_{kind}"), self.schema(ref))
             r["discrepancies"] += bad
@@ -597,7 +751,7 @@ class Run:
             hist = self.alembic(kind, img[f"{kind}-rel"], db, "history", "-r", f"{old.split(',')[0]}:head")[1].stdout.strip().splitlines()
             applied = applied_revisions(hist, old.split(",")[0])
             if p.returncode != 0:
-                r["discrepancies"].append(row(f"[{kind}] migrations of the release", "exit 0", p.returncode, (p.stderr or p.stdout)[-200:].replace("\n", " ")))
+                r["discrepancies"].append(row(f"[{kind}] migrations of the release", "exit 0", p.returncode, self.full_error(f"alembic {kind} release", (p.stderr or "") + (p.stdout or ""))))
             r["migrations"].append(f"{kind}: `{old}` → `{new}` на копии `{db}` за {secs:.1f} с (код выпуска `{RELEASE_HEADS[kind]}`); применено: {', '.join(applied) if applied else 'ничего (голова та же, что у прода)'}.")
         auth_c2, secs = self.start_app("auth", img["auth-rel"], "algo_auth_rel", "auth-rel")
         r["live"].append(f"auth выпуска `{RELEASE_HEADS['auth']}` на мигрированной копии: `/health/ready` = 200 через {secs:.1f} с.")
@@ -620,7 +774,8 @@ class Run:
         note = "скрипт и модуль выпуска положены в образ прода (порядок из шапки скрипта)"
         if p.returncode != 0:
             p2 = self.pay_tails_run(img["auth-prod"], "algo_auth", "before.json", [], "python", "-m", "scripts.pay_tails_before_after", "dump", "/out/before.json")
-            note = f"модуль выпуска не лёг на код прода (exit {p.returncode}: {(p.stderr or p.stdout)[-160:].strip()}); снят собственным скриптом прода"
+            why = self.full_error("pay_tails before", (p.stderr or "") + (p.stdout or ""))
+            note = f"модуль выпуска не лёг на код прода (exit {p.returncode}: {why}); снят собственным скриптом прода"
             p = p2
         self.result["pay_tails"].append(f"before (код прода `{PROD_HEADS['auth']}`, база `algo_auth`): exit {p.returncode}; {note}; {p.stdout.strip()[:200]}")
 
@@ -635,7 +790,12 @@ class Run:
             self.result["discrepancies"].append(row("pay_tails diff", "exit 0 (CLOSED-UNCHANGED OK)", d.returncode, "см. diff.txt: ворота закрытых строк не прошли"))
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def exit_code(discrepancies: Sequence[Dict[str, str]]) -> int:
+    """OPS-6 3: 0 only without discrepancies; 1 with them (2 - not checked - is raised as NotChecked)."""
+    return EXIT_DISCREPANCIES if discrepancies else EXIT_OK
+
+
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--name", required=True)
     ap.add_argument("--own", required=True)
@@ -646,35 +806,65 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--report", required=True)
     ap.add_argument("--infra-head", default="")
     ap.add_argument("--wait-queue", type=int, default=0, help="seconds to wait for two quiet minutes without the containers of the other runs")
+    ap.add_argument("--now", action="store_true", help="do not look at the queue of the other runs at all (the lead's explicit key)")
     ap.add_argument("--keep", action="store_true")
-    a = ap.parse_args(argv)
+    ap.add_argument("--prod-auth", required=True, help="head (commit) of auth-service on prod; now 5954b77")
+    ap.add_argument("--prod-exam", required=True, help="head of exam-service on prod; now f6c13cc")
+    ap.add_argument("--rel-auth", required=True, help="head of auth-service of the release; now 2b121865")
+    ap.add_argument("--rel-exam", required=True, help="head of exam-service of the release; now 1f84e32")
+    return ap
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    a = build_parser().parse_args(argv)
+    PROD_HEADS.update(auth=a.prod_auth, exam=a.prod_exam)
+    RELEASE_HEADS.update(auth=a.rel_auth, exam=a.rel_exam)
     run = Run(a)
-    folder = Path(a.mirror) / a.copy if a.copy else None
-    if folder is None or not folder.is_dir():
-        days = sorted(p.name for p in Path(a.mirror).iterdir() if p.is_dir() and all((p / f).exists() for _s, _d, f in DBS) and (p / "SHA256SUMS").exists())
-        if not days:
-            raise SystemExit("no full copy in " + a.mirror)
-        a.copy = days[-1]
-        folder = Path(a.mirror) / a.copy
     res = run.result
+    try:
+        return _main(a, run, res)
+    except NotChecked as e:
+        print(f"НЕ ПРОВЕРЕНО: {e}", file=sys.stderr)
+        return EXIT_NOT_CHECKED
+    except Damaged as e:
+        print(f"РАСХОЖДЕНИЕ: {e}", file=sys.stderr)
+        return EXIT_DISCREPANCIES
+    except Exception as e:                                    # any other failure of the run: not checked, with a text that carries no data of people
+        print(f"НЕ ПРОВЕРЕНО: {type(e).__name__}: {pg_error_summary(str(e))}", file=sys.stderr)
+        return EXIT_NOT_CHECKED
+
+
+def _main(a: argparse.Namespace, run: Run, res: Dict) -> int:
+    mirror = Path(a.mirror)
+    if not mirror.is_dir():
+        raise NotChecked(f"нет папки копий {mirror}")
+    day, prev_day, folder_rows = choose_copy(mirror, a.copy)
+    a.copy = day
+    folder = mirror / day
+    run.prev_folder = (mirror / prev_day) if prev_day else None
+    res["discrepancies"] += folder_rows
     for short, _db, fname in DBS:
-        days = sorted(p.name for p in Path(a.mirror).iterdir() if p.is_dir() and p.name <= a.copy and (p / fname).exists())[-3:]
-        run.recent_sizes[short] = [(day, (Path(a.mirror) / day / fname).stat().st_size) for day in days]
-    res.update({"copy": a.copy, "name": a.name, "infra_head": a.infra_head, "started": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")})
+        days = sorted(p.name for p in mirror.iterdir() if p.is_dir() and p.name <= a.copy and (p / fname).exists())[-3:]
+        run.recent_sizes[short] = [(d, (mirror / d / fname).stat().st_size) for d in days]
+    res.update({"copy": a.copy, "name": a.name, "infra_head": a.infra_head, "started": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+                "prev_copy": prev_day or "", "heads": {"prod_auth": a.prod_auth, "prod_exam": a.prod_exam, "rel_auth": a.rel_auth, "rel_exam": a.rel_exam}})
     res["not_proven"] = [
         "Четыре базы сняты не в один миг (подряд, в 03:30): связи между базами (ученик в auth ↔ сессия в exam/diagnostic) на границе минуты могут не сойтись; проверка этого не делалась.",
         "Время восстановления измерено на Mac владельца (контейнер Docker с 2 CPU / 2 ГБ), не на сервере прода; на сервере оно другое. Второй замер на сервере по плану ALGO-69 не делался (на серверы не ходим).",
-        "Сверка «копия против прода» (строки таблиц на проде в момент дампа) не делалась: на сервер не ходили; сверено дамп ↔ восстановленная база и миграции ↔ восстановленная схема.",
+        "Сверка «копия против прода» (строки таблиц на проде в момент дампа) не делалась: на сервер не ходили; сверено дамп ↔ восстановленная база, дамп ↔ дамп прошлой копии и миграции ↔ восстановленная схема.",
         "diagnostic и content: восстановлены и сверены по оглавлению, но не запускались, и их схема не сравнивалась с миграциями (головы прода не названы в ТЗ). Сервис content на живость не проверялся.",
         "exam запущен образом без Chromium (печать PDF, `/health` печатного узла не проверялись); приложения — в режиме `APP_ENV=development`, с выдуманными ключами, без реальной почты и без Redis прода.",
         "Проверки CHECK-ограничений и значений по умолчанию по оглавлению нет (они внутри `CREATE TABLE`); их сравнивает только сверка схемы с миграциями по таблицам и столбцам.",
     ]
+    if not prev_day:
+        res["not_proven"].append("Прошлой копии нет: строки таблиц не сравнивались с прошлой копией (проверены только пустые ключевые таблицы).")
     run.preflight()
     run.checksums(folder)
     res["figures"] = figures_line(folder)
     mtimes = [(folder / f).stat().st_mtime for _s, _d, f in DBS]
     dump_epoch = max(mtimes)
     res["dump_time"] = datetime.fromtimestamp(dump_epoch).strftime("%Y-%m-%d %H:%M (время Mac)")
+    res["age_hours"] = (time.time() - dump_epoch) / 3600.0
     run.start_postgres(folder)
     run.restore_all(folder)
     run.verify(folder, dump_epoch)
@@ -686,10 +876,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     Path(a.report).parent.mkdir(parents=True, exist_ok=True)
     Path(a.report).write_text(render_report(res), encoding="utf-8")
     (Path(a.work) / "result.json").write_text(json.dumps(res, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
-    print(f"copy={a.copy} restore_seconds={res['total_seconds']:.1f} wall_seconds={res['wall_seconds']:.0f} tables={res['tables']} rows={res['rows']} discrepancies={res['issues']}")
+    print(f"copy={a.copy} previous={prev_day or '-'} age_hours={res['age_hours']:.1f} restore_seconds={res['total_seconds']:.1f} wall_seconds={res['wall_seconds']:.0f} tables={res['tables']} rows={res['rows']} discrepancies={res['issues']}")
     for d in res["dbs"]:
         print(f"  {d['db']}: {d['seconds']:.1f} s, tables={d['tables']} rows={d['rows']} issues={d['issues']}")
-    return 0
+    return exit_code(res["discrepancies"])
 
 
 if __name__ == "__main__":

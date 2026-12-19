@@ -194,7 +194,7 @@ class E2E(unittest.TestCase):
         self.seed_morning_done()
 
     def set(self, **kw):
-        base = {"reconcile": "%d|%d|clean" % (T0 - 3 * 3600, T0 - 3 * 3600 + 60)}
+        base = {"reconcile": "%d|%d|clean|" % (T0 - 3 * 3600, T0 - 3 * 3600 + 60)}
         base.update(kw)
         (self.fake / "state.json").write_text(json.dumps(base))
 
@@ -228,7 +228,7 @@ class E2E(unittest.TestCase):
         self.run_watch(0)
         self.assertEqual(self.subjects(), [])
         self.run_watch(1)
-        self.assertEqual(self.subjects(), ["[ALGO] Сервис экзаменов и печати не работает — с 06:00"])
+        self.assertEqual(self.subjects(), ["[ALGO] Не работает: Сервис экзаменов и печати — с 06:00"])
         body = self.sink.letters[0].get_content()
         self.assertIn("Что увидит центр: экзамены и печать работ не открываются", body)
         self.assertIn("Техническое имя: svc:exam", body)
@@ -238,7 +238,7 @@ class E2E(unittest.TestCase):
         self.run_watch(2)
         self.run_watch(3)
         self.assertEqual(len(self.subjects()), 2)
-        self.assertTrue(self.subjects()[1].startswith("[ALGO] Восстановлено: «Сервис экзаменов и печати не работает»"), self.subjects()[1])
+        self.assertTrue(self.subjects()[1].startswith("[ALGO] Восстановлено: «Не работает: Сервис экзаменов и печати»"), self.subjects()[1])
         self.assertIn("(2 мин)", self.sink.letters[1].get_content())
         for f in (self.home / "algo-watch").iterdir():
             if f.is_file():
@@ -267,7 +267,7 @@ class E2E(unittest.TestCase):
         self.set(missing=["algo-staging-content-redis"])
         self.run_watch(0)
         self.run_watch(1)
-        self.assertIn("Быстрая память банка задач не работает", self.subjects()[0])
+        self.assertIn("Не работает: Быстрая память банка задач", self.subjects()[0])
 
     def test_stage_errors_do_not_reach_prod_and_prod_errors_do_not_reach_stage(self):
         lines = []
@@ -303,7 +303,7 @@ class E2E(unittest.TestCase):
         self.assertEqual(self.subjects(), ["[ALGO] Ночная копия баз не в порядке — с 06:00"])
 
     def test_reconcile_failed_is_an_alarm(self):
-        self.set(reconcile="%d|%d|failed" % (T0 - 3 * 3600, T0 - 3 * 3600 + 60))
+        self.set(reconcile="%d|%d|failed|" % (T0 - 3 * 3600, T0 - 3 * 3600 + 60))
         self.run_watch(0)
         self.run_watch(1)
         self.assertEqual(self.subjects(), ["[ALGO] Ночная сверка денег не прошла — с 06:00"])
@@ -382,7 +382,7 @@ class E2E(unittest.TestCase):
             self.run_watch(m)
         self.assertEqual(self.subjects(), [])
         self.run_watch(5)                                              # the pause ends at m5
-        self.assertEqual(self.subjects(), ["[ALGO] Сервис экзаменов и печати не работает — с 06:01"])
+        self.assertEqual(self.subjects(), ["[ALGO] Не работает: Сервис экзаменов и печати — с 06:01"])
 
     def test_corrupt_state_starts_again_with_one_letter(self):
         (self.home / "algo-watch" / "state.json").write_text("{not json")
@@ -390,18 +390,6 @@ class E2E(unittest.TestCase):
         self.assertEqual(self.subjects(), ["[ALGO] Сторож перезапущен с нуля"])
         self.run_watch(1)
         self.assertEqual(len(self.subjects()), 1)
-
-    def test_a_lock_held_longer_than_three_minutes_gives_a_letter_once(self):
-        lock = open(self.home / "algo-watch" / "lock-prod", "a+")
-        self.addCleanup(lock.close)
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        lock.seek(0)
-        lock.truncate()
-        lock.write(str(T0 - 400))
-        lock.flush()
-        self.run_watch(0)
-        self.run_watch(1)
-        self.assertEqual(self.subjects(), ["[ALGO] Сторож завис"])
 
     def test_mail_that_does_not_go_leaves_the_state_unreported_and_the_next_pass_sends(self):
         self.set(down=["algo-staging-exam"])

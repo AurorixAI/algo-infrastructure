@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import smtplib
 import ssl
 import subprocess
@@ -28,6 +29,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from email.mime.text import MIMEText
+from email.utils import formatdate, make_msgid
 from pathlib import Path
 
 TK = timezone(timedelta(hours=5))          # Tashkent: the server and the owner live in it; the rules never read the zone of the machine
@@ -42,18 +44,18 @@ SMTP_HOST, SMTP_PORT, SMTP_FROM = "smtp-relay.brevo.com", 587, "noreply@algolab.
 ENV_FILE = {"prod": "~/algo/.env.staging", "stage": "~/algo/.env.preview"}
 BACKUP_ROOT = "~/backups/prod_nightly"
 BACKUP_DBS = ["content", "diagnostic", "exam", "auth"]
-RECONCILE_OK = ("clean", "findings", "rebaselined")
+RECONCILE_OK = ("clean", "findings", "partial")        # partial = a normal status of the night (a payroll that was not recalculated); «rebaselined» is left out by the query
 
 MIN, HOUR, DAY = 60, 3600, 86400
 BAD_STREAK, BAD_WINDOW, BAD_COUNT = 2, 10 * MIN, 3     # a state is bad after 2 failures in a row OR 3 of the last 10 minutes
 GOOD_STREAK = 2
 REPEAT = {2: 3 * HOUR, 1: DAY}                          # a standing alarm is repeated every 3 hours, a warning every day
-EVENT_GAP = {"500": DAY}                                # an event key is told at most once per 3 hours (the 500 of a path - once a day)
+EVENT_GAP = {"500": DAY, "gap": 0}                       # an event key is told at most once per 3 hours (the 500 of a path - once a day; a gap of the watchman at once)
 FLAP_FLIPS, FLAP_WINDOW, FLAP_SILENCE = 3, HOUR, HOUR
-LIMIT_HOUR, LIMIT_DAY = 10, 40
+LIMIT_HOUR, LIMIT_DAY, LIMIT_SOFT = 10, 40, 6           # letters an hour / a day on the whole; of the hour no more than 6 for events and warnings, the rest is for alarms
+PART_FRESH = 2 * HOUR                                   # a `.part` of today younger than this is a copy still running
 GAP_SECONDS = 5 * MIN
 MORNING_HOUR, BACKUP_HOUR = 9, 5
-STUCK_LOCK_SECONDS = 3 * MIN
 FIRST_GROUP, WHOLE_CHECK, MAIL_TIMEOUT = 25, 35, 15    # seconds: the checks that need nothing first, all checks, one letter; the sum of the last two stays under the 55 of cron
 MUTE_WAIT = 70                                          # --mute waits so long for the pass in progress (a pass lasts up to 55 s)
 EVENT_KEEP = 2 * DAY                                    # an event key without waiting hits is forgotten after so long
@@ -79,8 +81,8 @@ BLIND = {"external": "страницы сайта снаружи", "logs": "жу
 PAGES = {"login": "вход в приложение", "home": "сайт algolab.me", "console": "консоль"}
 # kind -> (title, what the centre sees, what to do first, row of the runbook). {n} = name of the service / page / path
 KINDS = {
-    "svc": ("{n} не работает", None, "Зайти на сервер и посмотреть, какие контейнеры упали (`docker ps -a`), затем журнал упавшего.", "svc"),
-    "restart": ("{n} перезапустился", "на секунды страницы могли не открываться", "Посмотреть журнал перед перезапуском: `docker logs --tail 80 <контейнер>`; частый перезапуск — как сбой сервиса.", "restart"),
+    "svc": ("Не работает: {n}", None, "Зайти на сервер и посмотреть, какие контейнеры упали (`docker ps -a`), затем журнал упавшего.", "svc"),
+    "restart": ("Перезапуск: {n}", "на секунды страницы могли не открываться; возможная причина — нехватка памяти", "Посмотреть журнал перед перезапуском (`docker logs --tail 80 <контейнер>`) и не убила ли его нехватка памяти (`docker inspect`, OOMKilled); частый перезапуск — как сбой сервиса.", "restart"),
     "nodb": ("{n} не видит свою базу", "сервис отвечает ошибками, хотя сам жив", "Проверить контейнер базы (`docker ps`) и пулы соединений; после починки базы перезапустить сервис.", "nodb"),
     "cabinet": ("Кабинет не отвечает снаружи (вход по адресу сайта)", "вход и все экраны кабинета не открываются", "Проверить 401 через nginx; после перезапуска кабинета — `nginx -s reload`.", "cabinet"),
     "page": ("Не открывается {n}", "страница не открывается или открывается дольше 10 секунд", "С телефона открыть страницу; на сервере — `docker ps` и журнал nginx.", "page"),
@@ -88,17 +90,16 @@ KINDS = {
     "500": ("Ошибка 500 на {n}", "одно действие в кабинете закончилось ошибкой сервера", "Найти ошибку в журнале сервиса по времени; поправить новым выпуском.", "500"),
     "oom": ("Не хватило памяти: {n}", "процесс сервиса был убит и перезапущен, действие могло оборваться", "`docker stats --no-stream`, `docker inspect` (OOMKilled); временно поднять предел `docker update`, затем так же в compose.", "oom"),
     "mem": ("Мало памяти на сервере", "при нехватке сервер начнёт убивать процессы, сначала stage", "`free -h`, `docker stats --no-stream`; найти контейнер-виновник.", "mem"),
-    "disk": ("Заканчивается место на диске", "при полном диске перестанут писаться база и копии", "`df -h /`, `docker system df`, затем `scripts/server_housekeeping.sh --dry-run`.", "disk"),
+    "disk": ("Заканчивается место на диске", "при полном диске перестанут писаться база и копии", "`df -h /`, `docker system df`, затем `~/algo/algo-infrastructure/scripts/server_housekeeping.sh --dry-run`.", "disk"),
     "backup": ("Ночная копия баз не в порядке", "если случится беда, восстановиться будет не из чего", "`tail /var/log/algo-backup.log`; ручной запуск копии и проверка сумм.", "backup"),
     "reconcile": ("Ночная сверка денег не прошла", "ошибки в деньгах могут остаться незамеченными", "Посмотреть последние записи сверки в базе кабинета и журнал кабинета за ночь.", "reconcile"),
     "mac": ("Копия баз на Mac давно не обновлялась", "копии вне сервера нет: если сломается сама машина, база пропадёт", "На Mac запустить `pull_prod_backups.sh` вручную и посмотреть `pull.log`.", "mac"),
     "cert": ("Скоро кончается сертификат сайта", "через несколько дней браузеры перестанут пускать на сайт", "Проверить продление: `sudo certbot renew --dry-run`.", "cert"),
     "logread": ("Журнал сайта не читается", "сторож не видит ошибки сайта (сам сайт может быть цел)", "Сравнить строку журнала nginx с форматами в `nginx/conf.d`; поправить разбор сторожа.", "logread"),
     "docker": ("Сервер не отвечает на проверку", "возможно, сервер перегружен или docker завис", "Зайти на сервер, `uptime`, `docker ps`; если не отвечает — панель хостинга.", "docker"),
-    "gap": ("Сервер не работал", "в это время сайт не работал", "Проверить, что все контейнеры поднялись (`docker ps`), затем `nginx -s reload` и вход в приложение.", "gap"),
+    "gap": ("Сторож не работал", "в это время сторож ничего не проверял; если лежал сам сервер, сайт не открывался", "Проверить, что все контейнеры поднялись (`docker ps`), затем `nginx -s reload` и вход в приложение.", "gap"),
     "reset": ("Сторож перезапущен с нуля", "для центра ничего не меняется", "Проверить `~/algo-watch/`: диск, права на запись, `watch.log`.", "watch"),
     "blind": ("Сторож не видит: {n}", "сторож не видит этот показатель, сам сайт может быть цел", "Проверить этот показатель на сервере вручную (команда в инструкции) и посмотреть `~/algo-watch/watch.log`.", "blind"),
-    "stuck": ("Сторож завис", "в это время сторож не проверяет сайт", "Проверить `~/algo-watch/`: диск, права на запись, `watch.log`.", "watch"),
 }
 ROWS = sorted({v[3] for v in KINDS.values()})
 
@@ -157,11 +158,13 @@ def dur(seconds):
 # ─────────────────────────────────────────────── nginx log ──
 MONTHS = {m: i + 1 for i, m in enumerate("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split())}
 _T = r"(?P<t>\d\d/[A-Z][a-z]{2}/\d{4}:\d\d:\d\d:\d\d [+-]\d{4})"
-_REQ = r'"(?P<m>[A-Z]+) (?P<uri>\S+) HTTP/[\d.]+"'
+_REQ = r'"(?P<req>[^"]*)"'                                                       # anything between the quotes: a broken request is a known line, not a request
+RE_URI = re.compile(r"^[A-Z]+ (?P<uri>.+) HTTP/[\d.]+$")
 RE_PROD = re.compile(r'^\S+ - \[' + _T + r'\] ' + _REQ + r' (?P<st>\d{3}) \d+ [\d.]+ "(?P<ua>[^"]*)"'
-                     r'(?: "[^"]*" "[^"]*" "(?P<ur>[^"]*)" \S+ \S+)?$')        # prod_safe (with and without the tail), landing_prod_safe
-RE_MAIN = re.compile(r'^\S+ - \S+ \[' + _T + r'\] ' + _REQ + r' (?P<st>\d{3}) \d+ "[^"]*" "(?P<ua>[^"]*)" "[^"]*" req_id=\S*$')   # main of port 80
+                     r'(?: "[^"]*" "[^"]*" "(?P<ur>[^"]*)" \S+ \S+| "(?P<ur2>[^"]*)")?$')   # prod_safe (old and with the tail), landing_prod_safe (old and with the upstream time)
+RE_MAIN = re.compile(r'^\S+ - \S+ \[' + _T + r'\] ' + _REQ + r' (?P<st>\d{3}) \d+ "[^"]*" "(?P<ua>[^"]*)" "[^"]*"(?: req_id=\S*)?$')   # main of port 80 (stock: no req_id)
 RE_ERRLOG = re.compile(r"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d \[")                 # nginx's own error log line: known, not a request
+RE_START = re.compile(r"^(/docker-entrypoint|\d\d-[\w.-]+\.sh: |nginx: )")                # the lines of the start of the container: known, not requests
 
 
 def _local_epoch(t):
@@ -181,7 +184,7 @@ def _iso_epoch(t):
 def parse_line(line):
     """-> dict(family 'prod'|'stage', ts, status, path, own (nginx answered itself: upstream '-'), ua) | 'skip' (a known line that is no request) | None (unknown)."""
     line = line.rstrip("\r\n")
-    if not line.strip() or RE_ERRLOG.match(line):
+    if not line.strip() or RE_ERRLOG.match(line) or RE_START.match(line):
         return "skip"
     try:
         if line.startswith("{"):
@@ -189,15 +192,13 @@ def parse_line(line):
             uri = j["uri"]
             return {"family": "stage", "ts": _iso_epoch(j["time"]), "status": int(j["status"]), "path": uri.split("?", 1)[0],
                     "own": str(j.get("upstream_response_time", "")) == "-", "ua": ""}
-        m = RE_PROD.match(line)
-        if m:
-            ur = m.group("ur")
-            return {"family": "prod", "ts": _local_epoch(m.group("t")), "status": int(m.group("st")), "path": m.group("uri").split("?", 1)[0],
-                    "own": ur == "-", "ua": m.group("ua")}
-        m = RE_MAIN.match(line)
-        if m:
-            return {"family": "prod", "ts": _local_epoch(m.group("t")), "status": int(m.group("st")), "path": m.group("uri").split("?", 1)[0],
-                    "own": False, "ua": m.group("ua")}
+        for rx, tail in ((RE_PROD, True), (RE_MAIN, False)):
+            m = rx.match(line)
+            if m:
+                u = RE_URI.match(m.group("req"))
+                ur = (m.group("ur") or m.group("ur2")) if tail else None
+                return {"family": "prod", "ts": _local_epoch(m.group("t")), "status": int(m.group("st")), "path": u.group("uri").split("?", 1)[0] if u else "",
+                        "own": ur == "-", "ua": m.group("ua")}
     except (ValueError, KeyError, TypeError):
         return None
     return None
@@ -211,7 +212,8 @@ def norm_path(p):
 
 def parse_log(text, target, now):
     """-> (minutes {minute_start: {'api': n, 'e5': n, 'e500': {path: n}}}, unknown_share, lines). Requests of the watchman itself are not counted;
-    the 503 that nginx answered itself (a refusal by rate, upstream '-') is not a failure."""
+    the 503 that nginx answered itself (a refusal by rate, upstream '-') is neither a failure nor a request: it is out of the denominator too.
+    The own requests of the watchman at stage carry no user agent in the JSON line: they are `GET /api/v1/auth/me` answered 401, never a 5xx, so they cannot count as an error."""
     family = "prod" if target == "prod" else "stage"
     minutes, lines, unknown = {}, 0, 0
     for line in text.splitlines():
@@ -224,9 +226,11 @@ def parse_log(text, target, now):
             continue
         if p["family"] != family or "algo-watch" in p["ua"] or not p["path"].startswith("/api/"):
             continue
+        if p["status"] == 503 and p["own"]:
+            continue                                      # nginx refused by rate: not a request that reached a service
         b = minutes.setdefault(p["ts"] // 60 * 60, {"api": 0, "e5": 0, "e500": {}})
         b["api"] += 1
-        if 500 <= p["status"] <= 599 and not (p["status"] == 503 and p["own"]):
+        if 500 <= p["status"] <= 599:
             b["e5"] += 1
         if p["status"] == 500:
             k = norm_path(p["path"])
@@ -247,9 +251,12 @@ def judge_errors(minutes, now):
 
 # ─────────────────────────────────────────────── judging of single facts (pure) ──
 def judge_backup(info):
-    """info: {'today': bool, 'part': bool, 'files': {db: size}, 'prev': {db: size}|None, 'sums': 'ok'|'bad'|'none'} -> (level, text) | None (a copy is still running)."""
-    if info.get("part"):
-        return None
+    """info: {'today': bool, 'part': age in seconds of the youngest `.part` of TODAY's folder | None, 'files': {db: size}, 'prev': {db: size}|None,
+    'sums': 'ok'|'bad'|'none'} -> (level, text) | None (a copy is still running)."""
+    if info.get("part") is not None:
+        if info["part"] < PART_FRESH:
+            return None
+        return 2, "копия не закончена: файл .part лежит уже %s" % dur(info["part"])
     if not info.get("today"):
         return 2, "нет папки ночной копии за сегодня"
     missing = [d for d in BACKUP_DBS if info["files"].get(d, 0) <= 0]
@@ -274,7 +281,7 @@ def judge_reconcile(row, now):
         return 2, "последняя сверка денег не закончена"
     if row["status"] not in RECONCILE_OK:
         return 2, "последняя сверка денег закончилась со статусом «%s»" % row["status"]
-    return 0, "прошла, статус «%s»" % row["status"]
+    return 0, "прошла, статус «%s»" % row["status"] + ("; не проверено: %d" % row["unchecked"] if row.get("unchecked") else "")
 
 
 def judge_mac(mark_ts, born, now):
@@ -300,7 +307,7 @@ def metric_level(kind, value, prev):
 # ─────────────────────────────────────────────── the decision (pure) ──
 def new_state(now):
     return {"v": 1, "born": now, "last_run": None, "keys": {}, "counters": {}, "events": {}, "sent": [], "mute_until": 0, "morning_day": "",
-            "wm": 0, "day500": [], "incidents": [], "cache": {}}
+            "wm": 0, "day500": [], "incidents": [], "cache": {}, "soft": []}
 
 
 def _observe(st, key, level, detail, now):
@@ -347,23 +354,38 @@ def _observe(st, key, level, detail, now):
 
 
 def _event(st, key, ident, value, now):
+    """-> how much the counter grew (an event was put to wait), 0 otherwise."""
     prev = st["counters"].get(key)
     st["counters"][key] = [ident, value]
     if prev is None or prev[0] != ident or value < prev[1]:
-        return                                            # a new container / a counter that went back: a new starting point, not an event
+        return 0                                          # a new container / a counter that went back: a new starting point, not an event
     if value > prev[1]:
         _push_event(st, key, now, value - prev[1], "счётчик вырос с %d до %d" % (prev[1], value))
+        return value - prev[1]
+    return 0
 
 
 def _push_event(st, key, now, n, text):
     e = st["events"].setdefault(key, {"pending": [], "last_sent": 0})
     e["pending"].append([now, n, text])
+    if kind_of(key) in ("gap", "oom", "restart"):
+        st["incidents"].append([now, key])                # a failure of the day, told in the morning letter
+
+
+def _all_bad(k, now):
+    """Every observation of the last 10 minutes is bad and the oldest is at least 9 minutes old: not a flicker any more."""
+    return bool(k["hist"]) and all(e[1] > 0 for e in k["hist"]) and k["hist"][0][0] <= now - BAD_WINDOW + MIN
+
+
+def _hard(items):
+    """A letter that carries an alarm (or a recovery from one); the rest - events and warnings - has its own smaller limit."""
+    return any(i["type"] == "up" or i["level"] == 2 for i in items)
 
 
 def decide(facts, state, now):
     """(facts, previous state, time) -> (mail | None, new state). The state keeps «reported» unchanged: commit_sent() moves it after a successful send."""
     st = copy.deepcopy(state) if state else new_state(now)
-    for k in ("wm", "day500", "incidents", "cache", "sent", "counters", "events", "mute_until", "morning_day"):
+    for k in ("wm", "day500", "incidents", "cache", "sent", "soft", "counters", "events", "mute_until", "morning_day"):
         st.setdefault(k, new_state(now)[k])
     last = st.get("last_run")
     if last is not None and now < last:                   # the clock went back: a silent new starting point
@@ -371,6 +393,7 @@ def decide(facts, state, now):
             k["hist"] = [e for e in k["hist"] if e[0] <= now]
             k["flips"] = [t for t in k["flips"] if t <= now]
         st["sent"] = [t for t in st["sent"] if t <= now]
+        st["soft"] = [t for t in st["soft"] if t <= now]
         st["wm"] = min(st["wm"], now)
     elif last is not None and now - last > GAP_SECONDS:
         _push_event(st, "gap", now, 1, "с %s до %s" % (hhmm(last, now), hhmm(now, now)))
@@ -399,15 +422,22 @@ def decide(facts, state, now):
         st["wm"] = max(st["wm"], max([m for m in minutes if m < end] or [st["wm"]]))
     st["day500"] = [e for e in st["day500"] if now - e[0] <= DAY]
     st["incidents"] = [e for e in st["incidents"] if now - e[0] <= DAY]
-    for key, (ident, value) in facts.get("counters", {}).items():
-        _event(st, key, ident, value, now)
+    killed = False
+    for key, (ident, value) in sorted(facts.get("counters", {}).items(), key=lambda kv: kv[0] == "oom:machine"):      # the machine is judged last
+        if key == "oom:machine" and killed:
+            st["counters"][key] = [ident, value]          # a container told the kill itself: «on the machine» would tell it twice
+        elif _event(st, key, ident, value, now) and key.startswith("oom:"):
+            killed = True
 
     st["events"] = {k: e for k, e in st["events"].items() if e["pending"] or now - e["last_sent"] <= EVENT_KEEP}     # the keys of 500 on paths would grow for ever
     items = []
     for key, k in sorted(st["keys"].items()):
         k["flips"] = [t for t in k["flips"] if now - t < FLAP_WINDOW]
-        if now < k["flap_until"]:
-            continue
+        if k["flap_until"]:
+            if now >= k["flap_until"] or _all_bad(k, now):
+                k["flap_until"], k["last_mail"] = 0, 0    # the silence is over, or the key is bad for 10 minutes without a break: a standing failure is told at once
+            else:
+                continue
         a, r = k["actual"], k["reported"]
         if len(k["flips"]) >= FLAP_FLIPS and a != r:
             items.append({"type": "flap", "key": key, "level": a, "since": k["since"], "detail": k["detail"]})
@@ -425,12 +455,13 @@ def decide(facts, state, now):
     today = tk(now).strftime("%Y-%m-%d")
     morning = tk(now).hour >= MORNING_HOUR and st["morning_day"] != today and "morning" in facts
     st["sent"] = [t for t in st["sent"] if now - t < DAY]
+    st["soft"] = [t for t in st["soft"] if now - t < HOUR]
     mail = None
     if morning:
         subject, body = render_morning(facts["morning"], st, items, now, facts.get("target", "prod"))
         mail = {"kind": "morning", "subject": subject, "body": body, "items": items, "day": today}
     elif items and now >= st["mute_until"]:
-        if sum(1 for t in st["sent"] if now - t < HOUR) < LIMIT_HOUR and len(st["sent"]) < LIMIT_DAY:
+        if sum(1 for t in st["sent"] if now - t < HOUR) < LIMIT_HOUR and len(st["sent"]) < LIMIT_DAY and (_hard(items) or len(st["soft"]) < LIMIT_SOFT):
             subject, body = render_alert(items, st, now, facts.get("target", "prod"))
             mail = {"kind": "alert", "subject": subject, "body": body, "items": items}
     return mail, st
@@ -451,12 +482,22 @@ def commit_sent(state, mail, now):
             k["reported"], k["rsince"] = it["level"], it["since"]
         elif t == "up":
             k["reported"], k["rsince"] = 0, None
+        elif t == "repeat":
+            k["reported"] = it["level"]                   # a standing failure that fell to a warning is told as a warning: a new rise is then a new letter
         elif t == "flap":
             k["reported"], k["rsince"], k["flap_until"], k["flips"] = it["level"], it["since"], now + FLAP_SILENCE, []
     if mail["kind"] == "morning":
         st["morning_day"] = mail["day"]
-    st["sent"].append(now)
+    count_sent(st, mail, now)
     return st
+
+
+def count_sent(st, mail, now):
+    """The letter goes into the counters of the limits. Idempotent for one minute: main() counts it BEFORE the send, commit_sent() after it."""
+    if now not in st["sent"]:
+        st["sent"].append(now)
+    if mail["kind"] != "morning" and not _hard(mail["items"]) and now not in st["soft"]:
+        st["soft"].append(now)
 
 
 # ─────────────────────────────────────────────── words of the letters (pure) ──
@@ -465,13 +506,13 @@ def _item_text(it, now):
     title, sees, first, row = info_for(key)
     n = it.get("count", 1)
     if key == "gap":
-        title = "Сервер не работал " + it["detail"]
+        title = "Сторож не работал %s (сервер лежал или был перегружен)" % it["detail"]
     if t == "event":
         head = title if n <= 1 else "%s (%d раз)" % (title, n)
     elif t == "up":
         head = "Восстановлено: «%s» — %s–%s (%s)" % (title, hhmm(it["since"], now), hhmm(it["until"], now), dur(it["until"] - it["since"]))
     elif t == "flap":
-        head = "%s: то работает, то нет — молчим по этому пункту час" % title
+        head = "%s — то работает, то нет; молчим по этому пункту час" % title
     elif t == "repeat":
         head = "Всё ещё: %s — с %s" % (title, hhmm(it["since"], now))
     else:
@@ -503,9 +544,12 @@ def render_alert(items, st, now, target):
 def render_morning(info, st, items, now, target):
     bad = [(k, v) for k, v in sorted(st["keys"].items()) if v["actual"] > 0]
     alarm = [k for k, v in bad if v["actual"] == 2]
+    waiting = [i for i in items if i["type"] == "event" and kind_of(i["key"]) in ("gap", "oom", "restart")]           # happened, told only now
+    shaky = [k for k, v in sorted(st["keys"].items()) if v["actual"] == 0 and v["hist"] and v["hist"][-1][1] > 0]     # failed at the last look, not yet a state
+    trouble = [info_for(k)[0] for k in alarm] + [_item_text(i, now)[0] for i in waiting] + [info_for(k)[0] for k in shaky]
     prefix = "[stage] " if target == "stage" else "[ALGO] "
-    if alarm:
-        head = "Не всё работает — " + info_for(alarm[0])[0] + (" (и ещё %d)" % (len(alarm) - 1) if len(alarm) > 1 else "")
+    if trouble:
+        head = "Не всё работает — " + trouble[0] + (" (и ещё %d)" % (len(trouble) - 1) if len(trouble) > 1 else "")
     elif bad:
         head = "Всё работает, есть предупреждения: " + "; ".join(info_for(k)[0] for k, _ in bad)
     else:
@@ -526,6 +570,10 @@ def render_morning(info, st, items, now, target):
         lines.append("Сейчас не в порядке:")
         for k, v in bad:
             lines.append("  - %s — с %s (%s)" % (info_for(k)[0], hhmm(v["since"], now), v["detail"]))
+    if shaky:
+        lines.append("")
+        lines.append("Последняя проверка не прошла (ещё не сбой, если следующая пройдёт):")
+        lines.extend("  - %s (%s)" % (info_for(k)[0], st["keys"][k]["detail"]) for k in shaky)
     news = [i for i in items if i["type"] not in ("down", "escalate", "repeat")]       # the standing ones are listed above
     if news:
         lines.append("")
@@ -552,10 +600,11 @@ def load_env(path):
             line = line[7:].lstrip()
         key, _, val = line.partition("=")
         key, val = key.strip(), val.strip()
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
-            val = val[1:-1]
+        quoted = re.match(r"""^(["'])(.*?)\1\s*(?:#.*)?$""", val)                  # KEY="x" # note
+        if quoted:
+            val = quoted.group(2)
         else:
-            val = re.split(r"\s+#", val, 1)[0].strip()
+            val = re.split(r"\s+#", val, maxsplit=1)[0].strip()
         out[key] = val
     return out
 
@@ -582,16 +631,32 @@ def encode_subject(subject):
     return " ".join("=?utf-8?b?%s?=" % base64.b64encode(w).decode() for w in words)
 
 
-def send_mail(cfg, subject, body):
-    """The only place that sends. STARTTLS on every host except the loopback (the test receiver); raises on failure."""
+def _mail_expired(signum, frame):
+    raise TimeoutError("the letter took longer than %d s" % MAIL_TIMEOUT)
+
+
+def send_mail(cfg, subject, body, before_send=None):
+    """The only place that sends. STARTTLS on every host except the loopback (the test receiver); raises on failure. One limit for the WHOLE letter (alarm), not for
+    every exchange; `before_send` runs after the connection and the login, just before the text goes: the letter is counted there, so that a server that takes it and
+    answers late cannot let the limit of letters lag behind."""
     msg = MIMEText(body, "plain", "utf-8")                # compat32 keeps the words of the subject as they are
     msg["From"], msg["To"], msg["Subject"] = cfg["from"], cfg["to"], encode_subject(subject)
-    with smtplib.SMTP(cfg["host"], cfg["port"], timeout=MAIL_TIMEOUT) as s:
-        if cfg["host"] not in ("127.0.0.1", "localhost", "::1"):
-            s.starttls(context=ssl.create_default_context())
-        if cfg["user"] and cfg["password"]:
-            s.login(cfg["user"], cfg["password"])
-        s.send_message(msg)
+    msg["Date"] = formatdate()
+    msg["Message-ID"] = make_msgid(domain=cfg["from"].rpartition("@")[2] or "algolab.me")
+    old = signal.signal(signal.SIGALRM, _mail_expired)
+    signal.alarm(MAIL_TIMEOUT)
+    try:
+        with smtplib.SMTP(cfg["host"], cfg["port"], timeout=MAIL_TIMEOUT) as s:
+            if cfg["host"] not in ("127.0.0.1", "localhost", "::1"):
+                s.starttls(context=ssl.create_default_context())
+            if cfg["user"] and cfg["password"]:
+                s.login(cfg["user"], cfg["password"])
+            if before_send:
+                before_send()
+            s.send_message(msg)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
 
 
 def state_paths(home, target):
@@ -722,13 +787,13 @@ def collect(target, st, now, env_file):
             p = line.strip().split("|")
             if len(p) == 5:
                 rows[p[0].lstrip("/")] = p
-        if not rows and rc != 0:
+        if not rows and rc != 0 and "No such" not in err:                      # «No such object» is an answer of docker: the containers are not there
             return {"levels": {"docker": (2, "docker не отвечает на запросы")}}
         lv, ct = {"docker": (0, "docker отвечает")}, {}
         for n in names:
             s = short(n, target)
             if n not in rows:
-                lv["svc:" + s] = (2, "контейнера %s нет" % n)
+                lv["svc:" + s] = (2, "контейнеров нет" if not rows else "контейнера %s нет" % n)
                 continue
             _, cid, status, health, restarts = rows[n]
             lv["svc:" + s] = (2, "%s: статус %s%s" % (n, status, ", " + health if health else "")) if status != "running" or health == "unhealthy" else (0, "%s работает" % n)
@@ -737,7 +802,7 @@ def collect(target, st, now, env_file):
             if oom is not None:
                 ct["oom:" + s] = (cid, oom)
         vm = read_vmstat_oom()
-        if vm is not None and not any(k.startswith("oom:") for k in ct):
+        if vm is not None:                                # always: decide() names the machine only when no container grew (the kill of a main process resets its own counter)
             ct["oom:machine"] = ("host", vm)
         return {"levels": lv, "counters": ct, "running": [n for n in names if n in rows and rows[n][2] == "running"]}
 
@@ -819,19 +884,21 @@ def collect(target, st, now, env_file):
         d = tk(now)
         today = d.strftime("%Y%m%d")
         folder = root / today
-        info = {"today": folder.is_dir(), "part": any(root.glob("*/*.part")), "files": {}, "prev": None, "sums": "none"}
+        parts = [now - p.stat().st_mtime for p in folder.glob("*.part")] if folder.is_dir() else []          # only the folder of today: a `.part` of a past day is no excuse
+        info = {"today": folder.is_dir(), "part": min(parts) if parts else None, "files": {}, "prev": None, "sums": "none"}
         cache = dict(st.get("cache", {}))
         sums_cache = {k: v for k, v in cache.get("sums", {}).items() if k >= (d - timedelta(days=3)).strftime("%Y%m%d")}
         if info["today"]:
-            info["files"] = {db: (folder / ("algo-staging-%s-db.dump" % db)).stat().st_size if (folder / ("algo-staging-%s-db.dump" % db)).is_file() else 0
-                             for db in BACKUP_DBS}
-            if today not in sums_cache and not info["part"]:
-                sums_cache[today] = _check_sums(folder)
-            info["sums"] = sums_cache.get(today, "none")
+            info["files"] = {db: (folder / dump_name(db)).stat().st_size if (folder / dump_name(db)).is_file() else 0 for db in BACKUP_DBS}
+            sf = folder / "SHA256SUMS"
+            stamp = int(sf.stat().st_mtime) if sf.is_file() else 0
+            cached = sums_cache.get(today)                  # remembered by (day, mtime of the file of sums): a copy made again by hand is checked again
+            if not (isinstance(cached, list) and cached[0] == stamp) and not (info["part"] is not None and info["part"] < PART_FRESH):
+                sums_cache[today] = cached = [stamp, _check_sums(folder)]
+            info["sums"] = cached[1] if isinstance(cached, list) else "none"
         prev = sorted(p for p in root.glob("20*") if p.name < today and p.is_dir()) if root.is_dir() else []
         if prev:
-            info["prev"] = {db: (prev[-1] / ("algo-staging-%s-db.dump" % db)).stat().st_size if (prev[-1] / ("algo-staging-%s-db.dump" % db)).is_file() else 0
-                            for db in BACKUP_DBS}
+            info["prev"] = {db: (prev[-1] / dump_name(db)).stat().st_size if (prev[-1] / dump_name(db)).is_file() else 0 for db in BACKUP_DBS}
         cache["sums"] = sums_cache
         last = max([p for p in root.glob("20*") if p.is_dir()], default=None, key=lambda p: p.name) if root.is_dir() else None
         last_info = "нет копий"
@@ -841,8 +908,8 @@ def collect(target, st, now, env_file):
         return {"backup": info, "cache": cache, "last_backup": last_info}
 
     def reconcile():
-        q = ("select extract(epoch from started_at at time zone 'UTC')::bigint, coalesce(extract(epoch from finished_at at time zone 'UTC')::bigint, 0), status "
-             "from money_reconcile_runs order by started_at desc limit 1")
+        q = ("select extract(epoch from started_at at time zone 'UTC')::bigint, coalesce(extract(epoch from finished_at at time zone 'UTC')::bigint, 0), status, "
+             "coalesce(to_jsonb(m)->>'not_checked', '') from money_reconcile_runs m where status <> 'rebaselined' order by started_at desc limit 1")   # to_jsonb: no error on a table without the column
         try:
             rc, out, _ = run(["docker", "exec", pre + "auth-db", "psql", "-U", "algo", "-d", "algo_auth", "-At", "-F", "|", "-c", q], 15)
         except (subprocess.TimeoutExpired, OSError):
@@ -851,9 +918,13 @@ def collect(target, st, now, env_file):
             return {"blind": "psql вернул ошибку"}
         line = out.strip().splitlines()[0] if out.strip() else ""
         p = line.split("|")
-        if line and len(p) != 3:
+        if line and len(p) != 4:
             return {"blind": "psql вернул непонятную строку"}
-        return {"reconcile": {"started": int(p[0]), "finished": int(p[1]), "status": p[2]} if line else None}
+        try:
+            unchecked = sum(v for v in json.loads(p[3] or "{}").values() if isinstance(v, int)) if line else 0
+        except (ValueError, AttributeError):
+            unchecked = 0
+        return {"reconcile": {"started": int(p[0]), "finished": int(p[1]), "status": p[2], "unchecked": unchecked} if line else None}
 
     def unsent():
         try:
@@ -950,12 +1021,19 @@ def collect(target, st, now, env_file):
     return facts
 
 
+def dump_name(db):
+    return "algo-staging-%s-db.dump" % db
+
+
 def _check_sums(folder):
     sums = folder / "SHA256SUMS"
     if not sums.is_file():
         return "none"
     try:
-        for line in sums.read_text().splitlines():
+        lines = sums.read_text().splitlines()
+        if not {dump_name(db) for db in BACKUP_DBS} <= {l.partition("  ")[2].strip() for l in lines}:
+            return "bad"                                  # a file of sums that does not name all four dumps proves nothing
+        for line in lines:
             digest, _, name = line.partition("  ")
             h = hashlib.sha256()
             with (folder / name.strip()).open("rb") as f:
@@ -978,8 +1056,21 @@ def main(argv=None):
     ap.add_argument("--trial", action="store_true", help="send the trial letter and exit")
     ap.add_argument("--now", type=int, help="epoch seconds instead of the clock (for tests)")
     args = ap.parse_args(argv)
-    target, now = args.target, args.now or int(time.time())
     home = Path("~/algo-watch").expanduser()
+    try:
+        return run_pass(args, home)
+    except Exception as exc:                              # nothing may end the pass with a traceback into /dev/null: the kind of the error goes to the log and the system journal
+        kind = type(exc).__name__
+        log(home, "the pass failed: " + kind)
+        try:
+            syslog.syslog(syslog.LOG_ERR, "algo-watch: the pass failed: " + kind)
+        except OSError:
+            pass
+        return 1
+
+
+def run_pass(args, home):
+    target, now = args.target, args.now or int(time.time())
     home.mkdir(parents=True, exist_ok=True)
     paths = state_paths(home, target)
     env_file = args.env_file or ENV_FILE[target]
@@ -998,61 +1089,48 @@ def main(argv=None):
             print("trial letter failed: " + type(exc).__name__, file=sys.stderr)
             return 1
         return 0
-    lock = (home / ("lock-%s" % target)).open("a+")
-    if not take_lock(lock, MUTE_WAIT if args.mute is not None else 0):           # a pause waits for the pass in progress, the pass of cron does not
-        if args.mute is not None:
-            print("пауза не поставлена: сторож занят уже %d с, повторить" % MUTE_WAIT, file=sys.stderr)
-            return 1
-        lock.seek(0)
-        try:
-            since = int(lock.read().strip() or now)
-        except ValueError:
-            since = now
-        mark = home / ("stuck-%s.mark" % target)
-        if now - since > STUCK_LOCK_SECONDS and not (mark.exists() and now - mark.stat().st_mtime < 3 * HOUR) and cfg["to"]:
-            try:
-                title, _, first, row = info_for("stuck")
-                send_mail(cfg, "[%s] %s" % ("stage" if target == "stage" else "ALGO", title),
-                          "Предыдущий проход сторожа не кончился за %s.\nЧто сделать первым: %s (инструкция, строка «%s»)\nТехническое имя: stuck" % (dur(now - since), first, row))
-                mark.touch()
-            except Exception as exc:
-                log(home, "stuck letter failed: " + type(exc).__name__)
-        return 0
-    lock.seek(0)
-    lock.truncate()
-    lock.write(str(now))
-    lock.flush()
+    with (home / ("lock-%s" % target)).open("a+") as lock:     # nothing is written into it: cron kills a pass after 60 s and the kernel frees the lock
+        if not take_lock(lock, MUTE_WAIT if args.mute is not None else 0):           # a pause waits for the pass in progress, the pass of cron does not
+            if args.mute is not None:
+                print("пауза не поставлена: сторож занят уже %d с, повторить" % MUTE_WAIT, file=sys.stderr)
+                return 1
+            return 0
 
-    st, corrupt = load_state(paths)
-    if args.mute is not None:
-        st = st or new_state(now)
-        st["mute_until"] = (args.now or int(time.time())) + min(max(args.mute, 0), 120) * MIN     # the clock again: the wait for the lock may have taken a minute
-        if not save_state(paths, st):
-            print("пауза не поставлена: состояние сторожа некуда записать", file=sys.stderr)
+        st, corrupt = load_state(paths)
+        if args.mute is not None:
+            st = st or new_state(now)
+            st["mute_until"] = (args.now or int(time.time())) + min(max(args.mute, 0), 120) * MIN     # the clock again: the wait for the lock may have taken a minute
+            if not save_state(paths, st):
+                print("пауза не поставлена: состояние сторожа некуда записать", file=sys.stderr)
+                return 1
+            print("пауза до " + hhmm(st["mute_until"]))
+            return 0
+        facts = collect(target, st or new_state(now), now, env_file)
+        if corrupt:
+            facts["watch_reset"] = True
+        mail, new = decide(facts, st, now)
+        saved = save_state(paths, new)
+        if not saved:
+            syslog.syslog(syslog.LOG_ERR, "algo-watch: the state cannot be written anywhere; no letters")
             return 1
-        print("пауза до " + hhmm(st["mute_until"]))
+        if mail is None:
+            return 0
+        if not cfg["to"]:
+            log(home, "no address for letters")
+            return 1
+
+        def count_before_send():                              # the letter is counted once the server has let us in, before the text goes
+            pre = copy.deepcopy(new)
+            count_sent(pre, mail, now)
+            save_state(paths, pre)
+        try:
+            send_mail(cfg, mail["subject"], mail["body"], count_before_send)
+        except Exception as exc:                              # only the kind of the error: never a value
+            log(home, "send failed: " + type(exc).__name__)
+            return 1
+        save_state(paths, commit_sent(new, mail, now))
+        log(home, "sent: " + mail["kind"] + " " + ",".join(i["key"] for i in mail["items"])[:200])
         return 0
-    facts = collect(target, st or new_state(now), now, env_file)
-    if corrupt:
-        facts["watch_reset"] = True
-    mail, new = decide(facts, st, now)
-    saved = save_state(paths, new)
-    if not saved:
-        syslog.syslog(syslog.LOG_ERR, "algo-watch: the state cannot be written anywhere; no letters")
-        return 1
-    if mail is None:
-        return 0
-    if not cfg["to"]:
-        log(home, "no address for letters")
-        return 1
-    try:
-        send_mail(cfg, mail["subject"], mail["body"])
-    except Exception as exc:                              # only the kind of the error: never a value
-        log(home, "send failed: " + type(exc).__name__)
-        return 1
-    save_state(paths, commit_sent(new, mail, now))
-    log(home, "sent: " + mail["kind"] + " " + ",".join(i["key"] for i in mail["items"])[:200])
-    return 0
 
 
 if __name__ == "__main__":

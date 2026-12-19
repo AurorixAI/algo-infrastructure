@@ -20,7 +20,7 @@ A state key is «bad» after 2 failures in a row OR 3 failures among the last 10
 | 12 | limit of the day                      | 40 letters 23 h ago .. in the state; key down from m1    | none until m60 (the oldest is 24 h old), then the letter     |
 | 13 | first minute                          | no state; a failure; a counter 5                         | none (needs 2 failures; a counter has no starting point)     |
 | 14 | clock back                            | last_run = now+1000 s                                    | none, last_run = now, no «not working» letter                |
-| 15 | gap                                   | passes m0, then m12 (gap 12 min); gap of exactly 5 min   | m12 «Сервер не работал с 06:00 до 06:12»; exactly 300 s: none |
+| 15 | gap                                   | passes m0, then m12 (gap 12 min); gap of exactly 5 min   | m12 «Сторож не работал с 06:00 до 06:12 (сервер лежал или был перегружен)»; exactly 300 s: none |
 | 16 | event 13.12                           | oom_kill 1 at m0, 10 at m1; RestartCount 0 all the time | m1 letter: 9 kills (the old rule «2 in a row» missed it)     |
 | 17 | event repeats                         | oom +1 at m0, m60, m120, m180                            | m1 (1 time); m181 (3 times in one letter: 3 h after m1)      |
 | 18 | restart counters                      | id A: 3 -> 4 ; id B (recreated) 0 ; same id 5 -> 2       | event only for 3 -> 4                                        |
@@ -290,7 +290,7 @@ class Morning(unittest.TestCase):
         for i in range(2):
             _, st = W.decide({"levels": {"svc:exam": FAIL}}, st, now - 120 + i * 60)
         mail, st = W.decide({"morning": {"disk": "40%"}, "levels": {"svc:exam": FAIL}}, st, now)
-        self.assertEqual(mail["subject"], "[ALGO] Не всё работает — Сервис экзаменов и печати не работает")
+        self.assertEqual(mail["subject"], "[ALGO] Не всё работает — Не работает: Сервис экзаменов и печати")
         self.assertIn("Сбоев за сутки: 1", mail["body"])
 
     def test_22_zone_of_the_machine_does_not_change_the_morning_minute(self):
@@ -410,9 +410,10 @@ class Judges(unittest.TestCase):
     FILES = {"content": 1000, "diagnostic": 1000, "exam": 1000, "auth": 1000}
 
     def test_backup(self):
-        base = {"today": True, "part": False, "files": dict(self.FILES), "prev": dict(self.FILES), "sums": "ok"}
+        base = {"today": True, "part": None, "files": dict(self.FILES), "prev": dict(self.FILES), "sums": "ok"}
         self.assertEqual(W.judge_backup(base)[0], 0)
-        self.assertIsNone(W.judge_backup(dict(base, part=True)))                  # a copy is still running: not judged
+        self.assertIsNone(W.judge_backup(dict(base, part=600)))                   # a copy is still running (a `.part` of today, 10 minutes old): not judged
+        self.assertEqual(W.judge_backup(dict(base, part=3 * 3600))[0], 2)         # the same file 3 hours old: the copy is not finished
         self.assertEqual(W.judge_backup(dict(base, today=False))[0], 2)
         self.assertEqual(W.judge_backup(dict(base, files=dict(self.FILES, exam=0)))[0], 2)
         self.assertEqual(W.judge_backup(dict(base, sums="bad"))[0], 2)
@@ -451,7 +452,7 @@ class Env(unittest.TestCase):
 class Words(unittest.TestCase):
     def test_every_kind_has_text_and_a_row(self):
         for key in ("svc:exam", "restart:auth", "nodb:content", "cabinet", "page:login", "errors", "500:/api/v1/x", "oom:machine", "mem", "disk", "backup",
-                    "reconcile", "mac", "cert", "logread", "docker", "gap", "reset", "stuck", "svc:auth-db", "svc:nginx"):
+                    "reconcile", "mac", "cert", "logread", "docker", "gap", "reset", "svc:auth-db", "svc:nginx"):
             title, sees, first, row = W.info_for(key)
             self.assertTrue(title and sees and first and row, key)
 
@@ -491,7 +492,7 @@ class FakeRun:
             svc = cmd[2].split("-")[-1]
             return 0, ('{"status":"ok"}\n200' if svc == "content" else "x\n200") if svc not in self.nodb_bad else "x\n503", ""
         if cmd[:2] == ["docker", "exec"] and "psql" in cmd:
-            return 0, "%d|%d|clean\n" % (T0 - 3 * 3600, T0 - 3 * 3600 + 60), ""
+            return 0, "%d|%d|clean|\n" % (T0 - 3 * 3600, T0 - 3 * 3600 + 60), ""
         if cmd[:2] == ["docker", "logs"]:
             return 0, "", ""
         if cmd[0] == "curl":
@@ -570,8 +571,8 @@ class Ops2Words(unittest.TestCase):
     def test_databases_and_fast_memory_have_plain_names(self):
         want = {"auth": "кабинета", "diagnostic": "диагностики", "exam": "экзаменов", "content": "банка задач"}
         for svc, who in want.items():
-            self.assertEqual(W.info_for("svc:%s-db" % svc)[0], "База %s не работает" % who)
-            self.assertEqual(W.info_for("svc:%s-redis" % svc)[0], "Быстрая память %s не работает" % who)
+            self.assertEqual(W.info_for("svc:%s-db" % svc)[0], "Не работает: База %s" % who)
+            self.assertEqual(W.info_for("svc:%s-redis" % svc)[0], "Не работает: Быстрая память %s" % who)
         for name, sees in W.SVC.values():
             self.assertNotRegex(name + sees, r"«(auth|diagnostic|exam|content)»|База данных")
 

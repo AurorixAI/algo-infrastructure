@@ -23,12 +23,28 @@ class Runbook(unittest.TestCase):
         self.assertLessEqual(len(TEXT.splitlines()), 45)
 
     def test_after_a_restart_of_the_cabinet_nginx_is_reloaded_and_401_is_checked_through_nginx(self):
-        self.assertRegex(TEXT, r"docker restart[^\n]*кабинета[^\n]*nginx -s reload")
+        self.assertRegex(TEXT, r"docker restart[^\n]*ЛЮБОГО сервиса[^\n]*nginx -s reload")
         self.assertIn("api/v1/auth/me", TEXT)
         self.assertIn("401", TEXT)
 
     def test_the_death_of_one_worker_does_not_restart_the_container(self):
         self.assertIn("НЕ перезапускает", TEXT)
+
+    def test_a_limit_is_always_set_as_a_pair_and_the_rollback_is_a_recreation(self):
+        runbooks = (ROOT / "docs" / "engineering" / "RUNBOOKS.md").read_text(encoding="utf-8")
+        for text in (TEXT, runbooks):
+            self.assertIn("--memory <N>m --memory-swap <N>m", text)
+            self.assertNotIn("<2N>", text)
+            self.assertNotIn("только `--memory`", text)
+            self.assertIn("пересоздани", text)
+
+    def test_commands_that_read_a_log_through_a_pipe_take_the_error_stream_too_and_no_sudo_for_the_copy(self):
+        for line in TEXT.splitlines():
+            for cmd in re.findall(r"docker logs [^`]*?\\\|", line):
+                self.assertIn("2>&1", cmd, cmd)
+        self.assertNotIn("sudo /usr/local/sbin/algo-backup-prod.sh", TEXT)
+        self.assertIn("docker stop $(docker ps -q --filter name=algo-preview-)", TEXT)
+        self.assertIn("~/algo/algo-infrastructure/scripts/server_housekeeping.sh", TEXT)
 
 
 if __name__ == "__main__":

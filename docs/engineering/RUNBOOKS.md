@@ -22,11 +22,12 @@
 
 ## 2. Восстановление базы из ночной копии
 Когда: данные испорчены или потеряны (ошибочная миграция, удаление). **Сначала — бэкап текущего состояния**, даже испорченного.
-- Копии: каждую ночь **03:30** (Ташкент), `~/backups/prod_nightly/<YYYYMMDD>/algo-staging-<db>-db.dump` + `SHA256SUMS`; хранятся 14 дней; вторая копия скачивается на Mac владельца (`~/algolab-backups`, launchd `me.algolab.backup-pull`). Потеря данных при восстановлении — до ~24 ч (с 03:30). Перед выкладками делаются отдельные бэкапы в `~/release_dumps/`.
+- Копии: каждую ночь **03:30** (Ташкент), `~/backups/prod_nightly/<YYYYMMDD>/algo-staging-<db>-db.dump` + `SHA256SUMS`; рядом `figures.tar` — рисунки задач из тома `algo-staging_content-figures` (с 19.12; в старых папках его нет); хранятся 14 дней; вторая копия скачивается на Mac владельца (`~/algolab-backups`, launchd `me.algolab.backup-pull`). Потеря данных при восстановлении — до ~24 ч (с 03:30). Перед выкладками делаются отдельные бэкапы в `~/release_dumps/`.
 1. Проверить копию: `cd <каталог> && sha256sum -c --strict SHA256SUMS`.
 2. **Сначала восстановить во временную базу и посмотреть** (как в тренировке): `CREATE DATABASE restore_check;` → `pg_restore --no-owner --no-privileges --exit-on-error -d restore_check < <dump>` → счёт строк ключевых таблиц → сравнить с ожиданием. Время на auth: **2 с**.
 3. Если копия верна и решено восстанавливать прод: остановить сервис базы (`docker stop algo-staging-<svc>`), бэкап текущей базы (`pg_dump -Fc`), `pg_restore --clean --if-exists --no-owner --no-privileges -d <db>`, запустить сервис по п.1.3 с текущим образом, проверить.
 4. Банк задач (content) — особый порядок (DROP/CREATE DATABASE), см. PROD_RELEASE_PLAN «Откат → Банк».
+5. **Рисунки задач** (том `algo-staging_content-figures`; остановка записи не нужна: файлы только добавляются): `sha256sum -c --strict SHA256SUMS`, затем `docker exec -i algo-staging-content tar -C /data/figures -xf - < ~/backups/prod_nightly/<YYYYMMDD>/figures.tar`. Проверка: `docker exec algo-staging-content tar -C /data/figures -cf - . | tar -tf - | wc -l`. Команда проверена 19.12 на Mac во временном томе: список файлов и содержимое после распаковки совпали.
 
 ## 3. Сервис съедает память / сервер тормозит
 - Пределы памяти прода: 19.12 проверено на сервере — у кабинета, диагностики и экранов их НЕТ (пределы 03.11 сняты выкладками: ставились командой, а не файлом). Возвращаются файлом compose с выпуском READY-1. Смотреть: `docker inspect -f '{{.HostConfig.Memory}}'` (0 — предела нет).

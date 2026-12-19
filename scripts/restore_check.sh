@@ -9,6 +9,7 @@
 # prod versions alive on the restore (+ money reconcile without --apply) -> a SEPARATE copy migrated to the heads of the release -> money reconcile again -> pay_tails_before_after.
 # Any difference is only DESCRIBED (what / was / became / why); nothing is "fixed".  The report carries table names, codes of centres and numbers - never a person's data.
 #
+# Как часто запускать: раз в месяц и после каждой смены версии Postgres (проверка доказывает копию той ночи, а не будущие).
 # Everything this run creates (container, network, volume, images, git worktrees) is written to ONE file at the moment of creation and removed on EVERY exit by name
 # (LESSONS 230: nothing by a pattern).  --keep leaves the Postgres container with the restored bases (network and volume too) for the money gate of the lead:
 # the apps, images and worktrees are removed anyway.  Docker is not started while containers algo-e2e-* / algo-auth-test-fast-* exist (--wait-queue waits for two quiet minutes).

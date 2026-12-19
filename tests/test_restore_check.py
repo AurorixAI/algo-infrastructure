@@ -70,11 +70,14 @@ class Pure(unittest.TestCase):
         self.assertEqual(bad[0]["became"], "1")
 
     def test_freshness(self):
-        dump = 1_000_000.0
-        self.assertEqual(lib.freshness(dump - 3600, dump, "t")[2], [])
-        self.assertEqual(len(lib.freshness(dump - 49 * 3600, dump, "t")[2]), 1)                       # stale
-        self.assertEqual(len(lib.freshness(dump + 7200, dump, "t")[2]), 1)                            # from the future
-        self.assertEqual(len(lib.freshness(None, dump)[2]), 1)                                        # an empty zero is not proof
+        # OPS-5: the old rule («newest created_at older than 48 h = discrepancy») is replaced: auth by the last money reconcile, the others as a reference
+        dump = 1_800_000_000.0
+        self.assertEqual(lib.freshness_reconcile(dump - 3600, dump)[2], [])
+        self.assertEqual(len(lib.freshness_reconcile(dump - 27 * 3600, dump)[2]), 1)                  # stale
+        self.assertEqual(len(lib.freshness_reconcile(dump + 7200, dump)[2]), 1)                       # from the future
+        self.assertEqual(len(lib.freshness_reconcile(None, dump)[2]), 1)                              # an empty zero is not proof
+        self.assertIn("справка", lib.freshness_note(dump - 100 * 3600, "t"))                           # a quiet database: a note, not a discrepancy
+        self.assertIn("нет строк", lib.freshness_note(None, ""))
 
     def test_applied_revisions(self):
         hist = ["018_x -> 019_y (head), Print pdfs", "017_x -> 018_x, Drop templates", "016_x -> 017_x, Threshold"]

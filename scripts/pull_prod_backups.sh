@@ -22,9 +22,9 @@ index="$OUT/СПИСОК_БЭКАПОВ.txt.tmp"
   echo "Бэкапы базы данных прода algolab.me (копия с сервера на этот Mac)"
   echo "Обновлено: $(date '+%d.%m.%Y %H:%M')   Хранится: последние 30 дней"
   echo "Каждая папка = один ночной бэкап; в имени — дата и время создания на сервере (Ташкент)."
-  echo "Файлы: content = банк задач, diagnostic = диагностики и ответы, exam = экзамены, auth = пользователи и ученики."
+  echo "Файлы: content = банк задач, diagnostic = диагностики и ответы, exam = экзамены, auth = пользователи и ученики, рисунки = картинки к задачам (figures.tar; в старых копиях их нет)."
   echo
-  printf '%-18s %-10s %s\n' "Дата и время" "Проверка" "Размеры (content / diagnostic / exam / auth)"
+  printf '%-18s %-10s %s\n' "Дата и время" "Проверка" "Размеры (content / diagnostic / exam / auth / рисунки)"
 } > "$index"
 
 for d in $(ls -d "$MIRROR"/2*/ 2>/dev/null | sort -r); do
@@ -41,6 +41,7 @@ for d in $(ls -d "$MIRROR"/2*/ 2>/dev/null | sort -r); do
     ln -f "$src" "$folder/prod_${db}_${stamp}.dump"
     sizes="$sizes / $(du -h "$src" | cut -f1 | tr -d ' ')"
   done
+  if [ -f "$d/figures.tar" ]; then ln -f "$d/figures.tar" "$folder/prod_figures_${stamp}.tar"; sizes="$sizes / $(du -h "$d/figures.tar" | cut -f1 | tr -d ' ')"; else sizes="$sizes / —"; fi   # OPS-5: pictures of the tasks; old folders have none (not an error)
   cp -f "$d/SHA256SUMS" "$folder/SHA256SUMS_исходные_имена.txt"
   printf '%-18s %-10s %s\n' "$human" "$ok" "${sizes# / }" >> "$index"
 done

@@ -17,8 +17,9 @@ import re
 import secrets
 import subprocess
 import sys
+import tarfile
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -166,17 +167,39 @@ def compare_sequences(toc: Sequence[Tuple[str, str, str]], setvals: Dict[str, Tu
     return out
 
 
-def freshness(newest_epoch: Optional[float], dump_epoch: float, table: str = "", note: str = "") -> Tuple[str, Optional[float], List[Dict[str, str]]]:
-    """-> (text for the report, hours between the newest row and the dump or None, discrepancies).  ``note``: what else is known (sizes of the last copies)."""
-    if newest_epoch is None:
-        return "ни в одной таблице с created_at нет строк", None, [row("свежесть", "-", "строк нет", "ни в одной таблице с created_at нет строк")]
-    gap = (dump_epoch - newest_epoch) / 3600.0
-    bad: List[Dict[str, str]] = []
+TASHKENT = timezone(timedelta(hours=5))                         # the report names the zone: times of the server are Tashkent (UTC+5)
+RECONCILE_MAX_HOURS = 26                                        # the money reconcile writes a row every night (03:45): older than this before the copy = the copy or the night job is stale
+
+
+def freshness_reconcile(started_epoch: Optional[float], dump_epoch: float) -> Tuple[str, Optional[float], List[Dict[str, str]]]:
+    """OPS-5: freshness of the auth copy by the LAST nightly money reconcile (``money_reconcile_runs.started_at``), not by ``created_at`` (a quiet database proves nothing).
+    -> (text, hours between the reconcile and the dump | None, discrepancies)."""
+    if started_epoch is None:
+        return "в таблице сверки денег нет записей", None, [row("свежесть auth", f"сверка не старше {RECONCILE_MAX_HOURS} ч до снятия", "записей нет", "money_reconcile_runs пуста: свежесть копии нечем подтвердить")]
+    gap = (dump_epoch - started_epoch) / 3600.0
+    when = datetime.fromtimestamp(started_epoch, TASHKENT).strftime("%d.%m %H:%M")
     if gap < -FUTURE_SECONDS / 3600.0:
-        bad.append(row("свежесть", "самая новая строка не позже снятия", f"строка на {-gap:.1f} ч ПОЗЖЕ снятия", f"{table}: строка из будущего относительно копии"))
-    elif gap > FRESH_HOURS:
-        bad.append(row("свежесть", f"самая новая строка не старше {FRESH_HOURS} ч до снятия", f"{gap:.1f} ч", f"{table}: давно ничего не писали (тихая база или устаревшая копия). {note}".strip()))
-    return f"самая новая строка за {gap:.1f} ч до снятия ({table})", gap, bad
+        return f"сверка {when} (Ташкент, UTC+5) позже снятия", gap, [row("свежесть auth", "последняя сверка не позже снятия", f"сверка на {-gap:.1f} ч ПОЗЖЕ снятия", "запись из будущего относительно копии")]
+    if gap > RECONCILE_MAX_HOURS:
+        return f"последняя сверка {when} (Ташкент, UTC+5), за {gap:.1f} ч до снятия", gap, [row("свежесть auth", f"последняя сверка не старше {RECONCILE_MAX_HOURS} ч до снятия", f"{gap:.1f} ч", "ночная сверка не писала строк (стала ночная работа или копия устарела)")]
+    return f"свежа: сверка {when} (Ташкент, UTC+5)", gap, []
+
+
+def freshness_note(newest_epoch: Optional[float], table: str, note: str = "") -> str:
+    """OPS-5: the other three bases: size and the newest ``created_at`` as a reference ("справка"), never a discrepancy."""
+    when = "created_at нигде нет строк" if newest_epoch is None else f"самая новая строка {datetime.fromtimestamp(newest_epoch, TASHKENT).strftime('%d.%m %H:%M')} (Ташкент, UTC+5, {table})"
+    return f"справка: {when}. {note}".strip()
+
+
+def figures_line(folder: Path) -> str:
+    """OPS-5: what the copy says about the pictures of the tasks (read from ``figures.tar`` itself); '' when the copy has none (made before OPS-5)."""
+    tar = folder / "figures.tar"
+    if not tar.is_file():
+        return ""
+    with tarfile.open(tar) as t:
+        n = sum(1 for m in t.getmembers() if m.isfile())
+    word = "файл" if n % 10 == 1 and n % 100 != 11 else "файла" if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14) else "файлов"
+    return f"`figures.tar` в копии: {n} {word}, {tar.stat().st_size} байт"
 
 
 def compare_schemas(label: str, restored: Dict[str, Set[str]], built: Dict[str, Set[str]]) -> List[Dict[str, str]]:
@@ -254,7 +277,7 @@ def render_report(res: Dict) -> str:
     a("## 1. Копия и среда")
     a(f"- Копия: `~/algolab-backups/.mirror/{res['copy']}`, сумм по `SHA256SUMS`: {res['sha_ok']} из {res['sha_total']} совпали. Время снятия: {res['dump_time']} (по времени файлов).")
     a(f"- Postgres: `{res['pg_version']}`; контейнер `{res['name']}`, сеть `--internal`, портов наружу нет; почта выключена (`SMTP_*` пусто, `MAIL_STAGE_MODE=true`), `EXAM_RELEASE_SWEEP_SECONDS=0`, ключи выдуманные.")
-    a(f"- Потеря данных при худшем случае — до 24 часов (копия раз в сутки в 03:30); с учётом свежести ниже: самая новая запись по auth — {res['fresh'].get('auth', '-')}.")
+    a(f"- Потеря данных при худшем случае — до 24 часов (копия раз в сутки в 03:30); свежесть auth: {res['fresh'].get('auth', '-')}.")
     a("")
     a("## 2. Восстановление (`pg_restore --no-owner --no-privileges --exit-on-error -j 2`)")
     a("| база | файл | размер, байт | секунд | таблиц | строк | расхождений |")
@@ -293,7 +316,9 @@ def render_report(res: Dict) -> str:
         a(f"- {item}")
     a("")
     a("## 8. Чего в копии нет и где взять")
-    a("- Рисунки задач (`task_figures` в базе content есть как строки; сами файлы — на диске сервера): `~/algo/content/...` на сервере, отдельной копии нет.")
+    fig = res.get("figures", "")
+    a(f"- Рисунки задач (`task_figures` в базе content — строки; сами файлы — том `algo-staging_content-figures`): {fig}; восстановление — `RUNBOOKS.md` §2." if fig else
+      "- Рисунки задач (`task_figures` в базе content — строки; сами файлы — том `algo-staging_content-figures` на сервере): в этой копии рисунков нет (она снята до OPS-5), взять их неоткуда, кроме диска сервера.")
     a("- Файлы окружения (`.env`, ключи): лежат только на сервере и у владельца; в копию не попадают намеренно.")
     a("- Сертификаты (`/etc/letsencrypt`): на сервере; перевыпускаются certbot.")
     a("")
@@ -435,16 +460,20 @@ class Run:
                     k, v = l.rsplit("|", 1)
                     seqs[k] = int(v) if v else None
             issues += compare_indexes(toc, idx, cons) + compare_constraints(toc, cons) + compare_sequences(toc, setvals, seqs)
-            # freshness: the newest created_at of the whole database
-            cols = [l for l in self.psql(db, "select table_schema||'.'||table_name from information_schema.columns where column_name='created_at' and table_schema not in ('pg_catalog','information_schema')").splitlines() if l]
-            newest, where = None, ""
-            if cols:
-                union = " union all ".join("select '" + t + "', extract(epoch from max(created_at)::timestamptz) from " + ".".join('"' + p + '"' for p in t.split(".", 1)) for t in cols)
-                for line in self.psql(db, union).splitlines():
-                    name, v = line.rsplit("|", 1)
-                    if v and (newest is None or float(v) > newest):
-                        newest, where = float(v), name
-            text, _gap, bad = freshness(newest, dump_epoch, where, self.size_note(d))
+            # freshness: auth by the last nightly money reconcile (a fact of the night); the others: size and the newest created_at as a reference (OPS-5)
+            if d["short"] == "auth":
+                line = self.psql(db, "select coalesce(extract(epoch from max(started_at at time zone 'UTC'))::bigint::text, '') from money_reconcile_runs where status <> 'rebaselined'").strip()
+                text, _gap, bad = freshness_reconcile(float(line) if line else None, dump_epoch)
+            else:
+                cols = [l for l in self.psql(db, "select table_schema||'.'||table_name from information_schema.columns where column_name='created_at' and table_schema not in ('pg_catalog','information_schema')").splitlines() if l]
+                newest, where = None, ""
+                if cols:
+                    union = " union all ".join("select '" + t + "', extract(epoch from max(created_at)::timestamptz) from " + ".".join('"' + p + '"' for p in t.split(".", 1)) for t in cols)
+                    for line in self.psql(db, union).splitlines():
+                        name, v = line.rsplit("|", 1)
+                        if v and (newest is None or float(v) > newest):
+                            newest, where = float(v), name
+                text, bad = freshness_note(newest, where, self.size_note(d)), []
             self.result["fresh"][d["short"]] = text
             issues += bad
             d.update({"tables": len(tables), "rows": sum(actual.values()), "issues": len(issues), "indexes": len(idx), "constraints": len(cons), "sequences": len(seqs)})
@@ -642,6 +671,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ]
     run.preflight()
     run.checksums(folder)
+    res["figures"] = figures_line(folder)
     mtimes = [(folder / f).stat().st_mtime for _s, _d, f in DBS]
     dump_epoch = max(mtimes)
     res["dump_time"] = datetime.fromtimestamp(dump_epoch).strftime("%Y-%m-%d %H:%M (время Mac)")

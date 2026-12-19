@@ -93,6 +93,8 @@ class PartHelpers:
             data = (db * 100).encode()
             (f / ("algo-staging-%s-db.dump" % db)).write_bytes(data)
             sums.append("%s  algo-staging-%s-db.dump" % (hashlib.sha256(data).hexdigest(), db))
+        (f / "figures.tar").write_bytes(b"figures")                                         # OPS-5: a healthy night has the pictures too
+        sums.append("%s  figures.tar" % hashlib.sha256(b"figures").hexdigest())
         (f / "SHA256SUMS").write_text("\n".join(sums) + "\n")
         if part_age is not None:
             p = f / "algo-staging-exam-db.dump.part"
@@ -382,6 +384,20 @@ class Sums(PartHelpers, unittest.TestCase):
             self.assertEqual(self.collect(root)["levels"]["backup"][0], 2)
             sums.write_text("")
             self.assertEqual(self.collect(root)["levels"]["backup"][0], 2)
+
+
+    def test_10b_ops5_no_figures_today_is_a_warning_and_an_older_folder_without_them_is_fine(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            self.folder(root, "20261213")
+            os.remove(root / "20261213" / "figures.tar")                              # yesterday: made before OPS-5
+            self.folder(root, "20261214")
+            self.assertEqual(self.collect(root)["levels"]["backup"][0], 0)
+            os.remove(root / "20261214" / "figures.tar")                              # today: the figures are gone from the folder
+            (root / "20261214" / "SHA256SUMS").write_text("\n".join(l for l in (root / "20261214" / "SHA256SUMS").read_text().splitlines() if "figures" not in l) + "\n")
+            level, text = self.collect(root)["levels"]["backup"]
+            self.assertEqual(level, 1)
+            self.assertIn("рисунков", text)
 
 
 # ───────────────────────────────────────────────────────── 11. a repeat lowers «told» ──

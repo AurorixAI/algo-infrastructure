@@ -190,6 +190,8 @@ class E2E(unittest.TestCase):
             data = (db * 100).encode()
             (folder / ("algo-staging-%s-db.dump" % db)).write_bytes(data)
             sums.append("%s  algo-staging-%s-db.dump" % (sha256(data).hexdigest(), db))
+        (folder / "figures.tar").write_bytes(b"figures")                                   # OPS-5: a healthy night has the pictures too
+        sums.append("%s  figures.tar" % sha256(b"figures").hexdigest())
         (folder / "SHA256SUMS").write_text("\n".join(sums) + "\n")
         self.seed_morning_done()
 

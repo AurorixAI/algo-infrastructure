@@ -275,8 +275,13 @@ def judge_backup(info):
         return 2, "контрольные суммы копии не сошлись" if info.get("sums") == "bad" else "нет файла контрольных сумм копии"
     prev = info.get("prev") or {}
     small = [d for d in BACKUP_DBS if prev.get(d) and info["files"][d] * 2 < prev[d]]
+    warn = []
     if small:
-        return 1, "файл копии меньше половины вчерашнего: " + ", ".join(small)
+        warn.append("файл копии меньше половины вчерашнего: " + ", ".join(small))
+    if info.get("figures") == 0:                      # OPS-5: no pictures of the tasks in today's copy is a warning (the databases are fine); a key that is absent = an older collector; old folders are not judged
+        warn.append("в копии нет рисунков задач (figures.tar): базы целы, но если умрёт диск, рисунки к задачам пропадут")
+    if warn:
+        return 1, "; ".join(warn)
     return 0, "последняя копия в порядке"
 
 
@@ -923,7 +928,7 @@ def collect(target, st, now, env_file):
         today = d.strftime("%Y%m%d")
         folder = root / today
         parts = [now - p.stat().st_mtime for p in folder.glob("*.part")] if folder.is_dir() else []          # only the folder of today: a `.part` of a past day is no excuse
-        info = {"today": folder.is_dir(), "part": min(parts) if parts else None, "files": {}, "prev": None, "sums": "none"}
+        info = {"today": folder.is_dir(), "part": min(parts) if parts else None, "files": {}, "prev": None, "sums": "none", "figures": figures_size(folder if folder.is_dir() else None)}
         cache = dict(st.get("cache", {}))
         sums_cache = {k: v for k, v in cache.get("sums", {}).items() if k >= (d - timedelta(days=3)).strftime("%Y%m%d")}
         if info["today"]:
@@ -943,6 +948,7 @@ def collect(target, st, now, env_file):
         if last is not None:
             size = sum(f.stat().st_size for f in last.glob("*.dump"))
             last_info = "%s по Ташкенту, %d МБ" % (tk(last.stat().st_mtime).strftime("%d.%m %H:%M"), size // 1048576)
+            last_info += ", рисунки %d МБ" % (figures_size(last) // 1048576) if figures_size(last) else ", без рисунков"
         return {"backup": info, "cache": cache, "last_backup": last_info}
 
     def reconcile():
@@ -1061,6 +1067,15 @@ def collect(target, st, now, env_file):
 
 def dump_name(db):
     return "algo-staging-%s-db.dump" % db
+
+
+def figures_size(folder):
+    """OPS-5: size of `figures.tar` in the folder of a copy (0: none, or no folder)."""
+    try:
+        f = folder / "figures.tar" if folder is not None else None
+        return f.stat().st_size if f is not None and f.is_file() else 0
+    except OSError:
+        return 0
 
 
 def _check_sums(folder):

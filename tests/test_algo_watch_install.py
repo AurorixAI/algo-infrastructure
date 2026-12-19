@@ -28,6 +28,7 @@ FAKE_RSYNC = r'''#!/bin/sh
 mirror="$(eval echo \$$#)"
 d="$mirror/20261214"; mkdir -p "$d"
 printf 'data' > "$d/algo-staging-auth-db.dump"
+[ -n "$FAKE_FIG" ] && printf 'fig' > "$d/figures.tar"
 if [ -n "$FAKE_BAD_SUMS" ]; then echo "0000  algo-staging-auth-db.dump" > "$d/SHA256SUMS"; else echo "$FAKE_SUM  algo-staging-auth-db.dump" > "$d/SHA256SUMS"; fi
 '''
 
@@ -135,6 +136,20 @@ class MacPull(Base):
         p = self.run_script("pull_prod_backups.sh")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("touch ~/algo-watch/mac_pull_ok", (self.home / "ssh.log").read_text())
+
+    def test_figures_are_presented_next_to_the_dumps_and_an_old_folder_without_them_is_no_error(self):
+        self.prepare()
+        p = self.run_script("pull_prod_backups.sh", FAKE_FIG="1")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        shown = list((self.home / "algolab-backups" / "prod").glob("*/prod_figures_*.tar"))
+        self.assertEqual(len(shown), 1)
+        self.assertEqual(shown[0].read_bytes(), b"fig")
+        index = self.home / "algolab-backups" / "prod" / "СПИСОК_БЭКАПОВ.txt"
+        self.assertRegex([l for l in index.read_text().splitlines() if "OK" in l][0], r"/ [0-9.]+[KMB]$")
+        (self.home / "algolab-backups" / ".mirror" / "20261214" / "figures.tar").unlink()   # the folder of an older copy: no figures
+        p = self.run_script("pull_prod_backups.sh")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue([l for l in index.read_text().splitlines() if "OK" in l][0].endswith("/ —"))
 
     def test_no_mark_after_a_bad_sum_and_a_failed_mark_does_not_fail_the_pull(self):
         self.prepare()

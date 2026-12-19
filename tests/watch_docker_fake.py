@@ -5,6 +5,7 @@ a container WITHOUT `State.Health` fails with `map has no entry for key "Health"
 import json
 from pathlib import Path
 
+DEAD_ERR = "failed to connect to the docker API at unix:///nonexistent.sock; check if the path is correct and if the daemon is running: dial unix /nonexistent.sock: connect: no such file or directory\n"
 FIX = Path(__file__).resolve().parent / "fixtures"
 
 
@@ -14,8 +15,8 @@ def _load(kind):
 
 def inspect_answer(argv, down=(), missing=(), restarts=None, nohealth=None, unhealthy=(), dead=False):
     """argv = the words after `docker inspect`; -> (rc, stdout, stderr)."""
-    if dead:
-        return 1, "", "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n"
+    if dead:                                                        # a lying daemon, as snapshotted on the server: stdout `[]`, rc 1, «no such FILE or directory»
+        return 1, "[]\n", DEAD_ERR
     template, names = None, list(argv)
     no_check = lambda n: n.endswith(("-nginx", "-landing", "-frontend")) if nohealth is None else n in nohealth      # the real ones: these three have no HEALTHCHECK
     if names[:1] == ["-f"]:

@@ -19,7 +19,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_algo_watch as T  # noqa: E402
 from test_algo_watch_install import Base  # noqa: E402
-from watch_docker_fake import FIX, inspect_answer  # noqa: E402
+from watch_docker_fake import DEAD_ERR, FIX, inspect_answer  # noqa: E402
 
 W = T.W
 PRE = "algo-staging-"
@@ -111,6 +111,30 @@ class Inspect(unittest.TestCase):
                 self.assertEqual(facts["levels"]["docker"][0], 0)
                 self.assertEqual(facts["levels"]["svc:auth"], (2, "контейнеров нет"))
 
+    def test_a_dead_daemon_with_an_empty_array_is_not_no_containers(self):         # OPS-7b: stdout `[]`, «no such file or directory»
+        self.assertEqual(inspect_answer([PRE + "auth"], dead=True), (1, "[]\n", DEAD_ERR))
+        for label, answer in (("[]", (1, "[]\n", DEAD_ERR)), ("empty stdout", (1, "", DEAD_ERR)), ("[] and no words", (1, "[]\n", ""))):
+            with self.subTest(label):
+                facts = self.collect(replaced(T.FakeRun(), answer))
+                self.assertEqual(facts["levels"]["docker"], (2, "docker не отвечает на запросы"))
+                self.assertFalse([k for k in facts["levels"] if k.startswith("svc:")])
+
+    def test_only_the_exact_words_say_a_container_is_absent(self):
+        for err in ("Error response from daemon: No such container: x\n", "error: no such object: x\n", "ERROR: NO SUCH OBJECT: x\n"):
+            with self.subTest(err):
+                facts = self.collect(replaced(T.FakeRun(), (1, "[]\n", err)))
+                self.assertEqual(facts["levels"]["docker"][0], 0)
+                self.assertEqual(facts["levels"]["svc:auth"], (2, "контейнеров нет"))
+
+    def test_an_answer_about_some_names_with_a_dead_socket_does_not_say_the_others_are_absent(self):
+        part = inspect_answer([PRE + "auth", PRE + "exam"])[1]
+        facts = self.collect(replaced(T.FakeRun(), (1, part, DEAD_ERR)))
+        self.assertEqual(facts["levels"]["docker"], (2, "docker ответил не обо всех"))
+        self.assertEqual(facts["levels"]["svc:auth"], (0, PRE + "auth работает"))
+        self.assertEqual(facts["levels"]["svc:exam"], (0, PRE + "exam работает"))
+        self.assertNotIn("svc:content", facts["levels"])
+        self.assertNotIn("svc:nginx", facts["levels"])
+
     def test_json_with_health_null_and_odd_fields_does_not_break(self):
         o = json.loads((FIX / "inspect_no_healthcheck.json").read_text())
         o[0]["Name"], o[0]["State"]["Health"], o[0]["RestartCount"] = "/" + PRE + "nginx", None, None
@@ -160,6 +184,17 @@ class Facts(unittest.TestCase):
         rc, out, _, _ = self.facts(T.FakeRun(), env_text=None)
         self.assertEqual(rc, 1)
 
+    def test_a_failed_collection_prints_why_and_exit_1(self):
+        with mock.patch.object(W, "collect", side_effect=KeyError("x")):
+            rc, out, files, calls = self.facts(T.FakeRun())
+        self.assertEqual((rc, files, calls), (1, [], 0))
+        self.assertEqual(out.strip(), "проход не удался: KeyError")
+
+    def test_a_dead_daemon_in_facts(self):
+        rc, out, _, _ = self.facts(T.FakeRun(dead=True), target="stage")
+        self.assertEqual(rc, 1)
+        self.assertIn("docker — 2 — docker не отвечает на запросы", out)
+
     def test_prod_prints_its_own_facts_a_missing_nightly_copy_is_a_level(self):
         rc, out, _, _ = self.facts(T.FakeRun())
         self.assertEqual(rc, 1)
@@ -196,7 +231,9 @@ class InstallFacts(Base):
 class Docs(unittest.TestCase):
     def test_the_runbook_says_facts_before_and_a_trial_letter_after_and_names_the_stage_address(self):
         text = (Path(__file__).resolve().parents[1] / "docs" / "engineering" / "RUNBOOK_INCIDENT.md").read_text(encoding="utf-8")
-        for part in ("--facts", "пробное письмо", "WATCH_EMAIL", ".env.preview"):
+        self.assertIn("python3 scripts/algo_watch.py --target", text)
+        self.assertNotIn("~/algo-watch/algo_watch.py --target <prod|stage> --facts", text)
+        for part in ("--facts", "проход не удался", "пробное письмо", "WATCH_EMAIL", ".env.preview"):
             self.assertIn(part, text)
 
 

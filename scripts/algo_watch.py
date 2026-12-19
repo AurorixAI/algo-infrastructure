@@ -831,6 +831,7 @@ def collect(target, st, now, env_file):
         except (subprocess.TimeoutExpired, OSError):
             return {"levels": {"docker": (2, "docker не ответил за 12 секунд")}}
         dead = {"levels": {"docker": (2, "docker не отвечает на запросы")}}
+        gone = rc != 0 and re.search(r"no such (object|container)", err.lower()) is not None     # «контейнера нет» is said only with these words: «no such file or directory» is a dead socket
         if out.strip():
             try:
                 data = json.loads(out)
@@ -838,7 +839,7 @@ def collect(target, st, now, env_file):
                 return dead                               # a cut or garbled answer is not «no containers»
             if not isinstance(data, list):
                 return dead
-        elif rc != 0 and "no such" in err.lower():                # «No such object» is an answer of docker: the containers are not there
+        elif gone:                                        # «no such object» is an answer of docker: the containers are not there
             data = []
         else:
             return dead
@@ -849,9 +850,16 @@ def collect(target, st, now, env_file):
             state = o.get("State") if isinstance(o.get("State"), dict) else {}
             health = state.get("Health") if isinstance(state.get("Health"), dict) else {}      # no key, or null: a container without HEALTHCHECK
             rows[o["Name"].lstrip("/")] = [o["Name"], str(o.get("Id", "")), str(state.get("Status", "")), str(health.get("Status") or ""), o.get("RestartCount") or 0]
-        lv, ct = {"docker": (0, "docker отвечает")}, {}
+        if rc != 0 and not gone:
+            if not rows:
+                return dead                               # `[]` and an error that is not «no such object»: a lying daemon, not «no containers»
+            lv, ct = {"docker": (2, "docker ответил не обо всех")}, {}       # the found ones are right; the others are not said to be absent
+        else:
+            lv, ct = {"docker": (0, "docker отвечает")}, {}
         for n in names:
             s = short(n, target)
+            if n not in rows and lv["docker"][0]:
+                continue
             if n not in rows:
                 lv["svc:" + s] = (2, "контейнеров нет" if not rows else "контейнера %s нет" % n)
                 continue
@@ -1143,7 +1151,11 @@ def main(argv=None):
 def print_facts(target, now, env_file, cfg):
     """OPS-7: one pass for the person who installs: what the watchman sees right now. Nothing is written, no letter, no lock; no secret value is printed."""
     started = time.time()
-    facts = collect(target, new_state(now), now, env_file)
+    try:
+        facts = collect(target, new_state(now), now, env_file)
+    except Exception as exc:
+        print("проход не удался: " + type(exc).__name__)
+        return 1
     levels = facts["levels"]
     print("проход занял %.1f с" % (time.time() - started))
     bad = sorted((k, v) for k, v in levels.items() if v[0] != 0)

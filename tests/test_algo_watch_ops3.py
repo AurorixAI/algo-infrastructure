@@ -204,8 +204,7 @@ class LetterCounting(MainBase, unittest.TestCase):
         sink.step = 0.6                                            # every exchange is under the limit, the sum is not
         started = time.time()
         with mock.patch.object(W, "MAIL_TIMEOUT", 1):
-            with self.assertRaises(Exception):
-                W.send_mail(self.cfg(sink), "s", "b")
+            self.assertNotEqual(W.send_mail(self.cfg(sink), "s", "b"), W.ACCEPTED)
         self.assertLess(time.time() - started, 3)
         self.assertEqual(sink.letters, [])
 
@@ -218,9 +217,10 @@ class LetterCounting(MainBase, unittest.TestCase):
         with mock.patch.object(W, "MAIL_TIMEOUT", 1), mock.patch.object(W, "collect", return_value=facts):
             codes = [self.main(T0 + m * 60) for m in range(4)]
         st = json.loads((self.home / "algo-watch" / "state.json").read_text())
-        self.assertEqual(codes, [0, 1, 1, 1])
-        self.assertGreaterEqual(len(sink.letters), 1)               # the same letter is tried every minute until it is confirmed (the receiver is serial: some tries do not get in)
+        self.assertEqual(codes, [0, 1, 0, 0])                        # OPS-4 p.1: the answer was late = unclear: counted, and the same letter is not repeated for 10 minutes
+        self.assertEqual(len(sink.letters), 1)
         self.assertGreaterEqual(len(st["sent"]), len(sink.letters))   # the counter of the limit never lags behind what the receiver took
+        self.assertEqual(st["retry_at"], T0 + 60 + W.RETRY_UNCLEAR)
         self.assertEqual(st["keys"]["svc:exam"]["reported"], 0)
 
 
@@ -238,11 +238,13 @@ class MorningAfterDowntime(unittest.TestCase):
 
     def test_06_the_machine_was_down_0159_to_0930_the_title_is_not_all_works(self):
         facts = {"levels": {"svc:auth": FAIL}, "morning": {"disk": "место занято на 40%"}}
-        mail, _ = self.morning_mail([(day(9, 30), facts)])
+        first, _ = self.morning_mail([(day(9, 30), facts)])
+        self.assertTrue(first["kind"] == "alert" and "Сторож не работал с 01:59 до 09:30" in first["subject"], first["subject"])      # OPS-4 p.7: the first look failed, the morning waits a pass
+        mail, _ = self.morning_mail([(day(9, 30), facts), (day(9, 31), facts)])
         self.assertNotEqual(mail["subject"], "[ALGO] Всё работает")
         self.assertTrue(mail["subject"].startswith("[ALGO] Не всё работает"), mail["subject"])
-        self.assertIn("Сторож не работал с 01:59 до 09:30", mail["body"])
-        self.assertIn("Сбоев за сутки: 1", mail["body"])
+        self.assertIn("Сторож не работал", mail["body"])
+        self.assertIn("Сбоев за сутки: 2", mail["body"])             # the gap of the night and the cabinet that is now a state
 
     def test_06b_a_waiting_oom_or_restart_and_a_failing_last_look_are_in_the_title(self):
         quiet = {"morning": {"disk": "40%"}}
@@ -254,7 +256,9 @@ class MorningAfterDowntime(unittest.TestCase):
         self.assertIn("Сбоев за сутки: 1", mail["body"])
         st = W.new_state(day(8, 50))
         st["morning_day"], st["last_run"] = "2026-12-13", day(8, 58)
-        mail, _ = W.decide({"levels": {"svc:exam": FAIL}, **quiet}, st, day(9, 0))           # one failure: not yet a state, but not «all works»
+        mail, st = W.decide({"levels": {"svc:exam": FAIL}, **quiet}, st, day(9, 0))         # one failure: not yet a state; the morning waits for the next look (OPS-4 p.7), it is not «all works»
+        self.assertIsNone(mail)
+        mail, _ = W.decide({"levels": {"svc:exam": FAIL}, **quiet}, st, day(9, 1))
         self.assertTrue(mail["subject"].startswith("[ALGO] Не всё работает"), mail["subject"])
 
     def test_06c_a_calm_morning_stays_all_works(self):

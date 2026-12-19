@@ -9,6 +9,7 @@ set -euo pipefail
 TARGET="${1:-}"
 MODE="${2:-}"
 case "$TARGET" in prod|stage) ;; *) echo "usage: $0 <prod|stage> [--remove]" >&2; exit 2 ;; esac
+case "$MODE" in ""|--remove) ;; *) echo "usage: $0 <prod|stage> [--remove]" >&2; exit 2 ;; esac     # a mistyped mode is not an install
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DIR="$HOME/algo-watch"
 MARK="# algo-watch:$TARGET"
@@ -20,16 +21,16 @@ if [ "$MODE" != "--remove" ]; then
 fi
 BACKUP="$DIR/crontab.before.$(date +%Y%m%d%H%M%S)"
 # «no crontab» is an answer only with the text of crontab itself; any other failure (a busy spool, no rights) is not an empty crontab: refuse, change nothing.
-read_cron() {   # $1 = file
+read_cron() {   # $1 = file; 1 = the crontab could not be read (the caller says what that means: before the write nothing changed, after it the saved crontab goes back)
   local err rc=0
   err="$(crontab -l 2>&1 >"$1")" || rc=$?
   if [ "$rc" != 0 ]; then
-    case "$err" in *"no crontab for "*) : > "$1" ;; *) echo "refuse: crontab -l failed ($rc); nothing changed" >&2; exit 1 ;; esac
+    case "$err" in *"no crontab for "*) : > "$1" ;; *) return 1 ;; esac
   fi
 }
-read_cron "$BACKUP"
+read_cron "$BACKUP" || { echo "refuse: crontab -l failed; nothing changed" >&2; exit 1; }
 SECOND="$(mktemp "$DIR/crontab.second.XXXXXX")"
-read_cron "$SECOND"
+read_cron "$SECOND" || { rm -f "$SECOND"; echo "refuse: crontab -l failed; nothing changed" >&2; exit 1; }
 if ! cmp -s "$BACKUP" "$SECOND"; then rm -f "$SECOND"; echo "refuse: two reads of the crontab differ; nothing changed" >&2; exit 1; fi
 rm -f "$SECOND"
 others() { grep -v -F "$MARK" "$1" || true; }          # the CONTENT of the other lines (the cleaning and both reconciliations of money are there), not their number
@@ -37,13 +38,15 @@ HAD="$(grep -c -F "$MARK" "$BACKUP" || true)"
 NEW="$(mktemp "$DIR/crontab.new.XXXXXX")"
 others "$BACKUP" > "$NEW"
 [ "$MODE" = "--remove" ] || echo "$LINE" >> "$NEW"
-crontab "$NEW"
+crontab "$NEW" || { rm -f "$NEW"; echo "refuse: crontab could not write the new text; look at \`crontab -l\` (the saved crontab: $BACKUP)" >&2; exit 1; }
 AFTER_FILE="$(mktemp "$DIR/crontab.after.XXXXXX")"
-read_cron "$AFTER_FILE"
-if [ "$(others "$BACKUP")" != "$(others "$AFTER_FILE")" ]; then
-  crontab "$BACKUP"
+WHY=""
+read_cron "$AFTER_FILE" || WHY="the crontab could not be read after the write"
+[ -n "$WHY" ] || [ "$(others "$BACKUP")" = "$(others "$AFTER_FILE")" ] || WHY="other crontab lines changed"
+if [ -n "$WHY" ]; then
+  if crontab "$BACKUP"; then SAID="the saved crontab is back ($BACKUP)"; else SAID="the saved crontab could NOT be put back: run \`crontab $BACKUP\` by hand"; fi
   rm -f "$NEW" "$AFTER_FILE"
-  echo "refuse: other crontab lines changed; the saved crontab is back ($BACKUP)" >&2
+  echo "refuse: $WHY; $SAID" >&2
   exit 1
 fi
 AFTER="$(others "$AFTER_FILE" | grep -c . || true)"

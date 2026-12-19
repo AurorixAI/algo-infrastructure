@@ -238,7 +238,7 @@ class E2E(unittest.TestCase):
         self.run_watch(2)
         self.run_watch(3)
         self.assertEqual(len(self.subjects()), 2)
-        self.assertTrue(self.subjects()[1].startswith("[ALGO] Восстановлено: «Не работает: Сервис экзаменов и печати»"), self.subjects()[1])
+        self.assertTrue(self.subjects()[1].startswith("[ALGO] Снова работает: Сервис экзаменов и печати — "), self.subjects()[1])      # OPS-4 p.11: the words of a service that is back
         self.assertIn("(2 мин)", self.sink.letters[1].get_content())
         for f in (self.home / "algo-watch").iterdir():
             if f.is_file():
@@ -370,7 +370,9 @@ class E2E(unittest.TestCase):
     def test_the_morning_letter_says_it_could_not_check_instead_of_dropping_the_line(self):
         (self.home / "algo-watch" / "state.json").unlink()
         self.set(df_fail=True, free_fail=True, psql_fail=True)
-        self.run_watch(3 * 60)
+        for m in range(W.MORNING_WAIT + 1):                    # a look that failed at the first pass keeps the morning for a pass or two (OPS-4 p.7)
+            self.run_watch(3 * 60 + m)
+        self.assertEqual(len(self.sink.letters), 1)
         body = self.sink.letters[0].get_content()
         for label in ("Диск", "Память", "Ночная сверка денег"):
             self.assertIn("%s: не удалось проверить" % label, body)

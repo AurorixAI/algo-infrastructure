@@ -606,7 +606,7 @@ class Ops2State(unittest.TestCase):
 
     def test_no_parameter_that_nobody_reads(self):
         import inspect
-        self.assertEqual(list(inspect.signature(W._event).parameters), ["st", "key", "ident", "value", "now"])
+        self.assertEqual(list(inspect.signature(W._event).parameters), ["st", "key", "ident", "value", "now", "note"])
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ Three layers: collect() gathers the facts (docker, curl, /proc, df, TLS) in para
 (facts, previous state, time) -> (letter or nothing, new state) with no docker, no network and no clock inside; send_mail() is the only
 function that sends. The state is committed as «reported» only after a successful send (commit_sent). Everything of the watchman lives in
 ~/algo-watch/ (state, log, lock). Root is not needed. Secrets (SMTP_*) are read from the env file of the target and never printed.
-Rules of the letters: READY1_OPS_SPEC.md, section A.
+Rules of the letters: READY1_OPS_SPEC.md, section A and OPS-4.
 """
 from __future__ import annotations
 
@@ -52,10 +52,14 @@ GOOD_STREAK = 2
 REPEAT = {2: 3 * HOUR, 1: DAY}                          # a standing alarm is repeated every 3 hours, a warning every day
 EVENT_GAP = {"500": DAY, "gap": 0}                       # an event key is told at most once per 3 hours (the 500 of a path - once a day; a gap of the watchman at once)
 FLAP_FLIPS, FLAP_WINDOW, FLAP_SILENCE = 3, HOUR, HOUR
-LIMIT_HOUR, LIMIT_DAY, LIMIT_SOFT = 10, 40, 6           # letters an hour / a day on the whole; of the hour no more than 6 for events and warnings, the rest is for alarms
+LIMIT_HOUR, LIMIT_DAY, LIMIT_SOFT, LIMIT_SOFT_DAY = 10, 40, 6, 25   # letters an hour / a day on the whole; of them no more than 6 an hour and 25 a day that are not a NEW alarm
 PART_FRESH = 2 * HOUR                                   # a `.part` of today younger than this is a copy still running
 GAP_SECONDS = 5 * MIN
 MORNING_HOUR, BACKUP_HOUR = 9, 5
+MORNING_WAIT = 3                                        # the morning letter waits for a clear picture (no look that failed just now) for at most so many passes
+FLAP_BAD = 8 * MIN                                      # a key that fails without a break for so long ends the silence of a flap
+RETRY_UNCLEAR = 10 * MIN                                # after a send of unclear outcome the next try is not earlier than this
+ACCEPTED, REFUSED, UNCLEAR = "accepted", "refused", "unclear"      # the outcome of one send: the receiver took the letter / clearly refused it / nobody knows
 FIRST_GROUP, WHOLE_CHECK, MAIL_TIMEOUT = 25, 35, 15    # seconds: the checks that need nothing first, all checks, one letter; the sum of the last two stays under the 55 of cron
 MUTE_WAIT = 70                                          # --mute waits so long for the pass in progress (a pass lasts up to 55 s)
 EVENT_KEEP = 2 * DAY                                    # an event key without waiting hits is forgotten after so long
@@ -119,10 +123,15 @@ def name_of(key):
     return rest
 
 
+MACHINE_OOM = "На сервере убит процесс вне сервисов прода (stage, выкладка, служебная задача)"
+
+
 def info_for(key):
     kind = kind_of(key)
     title, sees, first, row = KINDS[kind]
     rest = key.partition(":")[2]
+    if key == "oom:machine":
+        return MACHINE_OOM, "обычно ничего; если рядом перезапуск сервиса — действие могло оборваться", first, row
     if sees is None:
         sees = SVC.get(rest, ("", "сервис не работает"))[1]
     return title.format(n=name_of(key)), sees, first, row
@@ -212,7 +221,7 @@ def norm_path(p):
 
 def parse_log(text, target, now):
     """-> (minutes {minute_start: {'api': n, 'e5': n, 'e500': {path: n}}}, unknown_share, lines). Requests of the watchman itself are not counted;
-    the 503 that nginx answered itself (a refusal by rate, upstream '-') is neither a failure nor a request: it is out of the denominator too.
+    the 429 and the 503 that nginx answered itself (a refusal by rate, upstream '-') are neither a failure nor a request: it is out of the denominator too.
     The own requests of the watchman at stage carry no user agent in the JSON line: they are `GET /api/v1/auth/me` answered 401, never a 5xx, so they cannot count as an error."""
     family = "prod" if target == "prod" else "stage"
     minutes, lines, unknown = {}, 0, 0
@@ -226,8 +235,8 @@ def parse_log(text, target, now):
             continue
         if p["family"] != family or "algo-watch" in p["ua"] or not p["path"].startswith("/api/"):
             continue
-        if p["status"] == 503 and p["own"]:
-            continue                                      # nginx refused by rate: not a request that reached a service
+        if p["status"] in (429, 503) and p["own"]:
+            continue                                      # nginx refused by rate (either status): not a request that reached a service
         b = minutes.setdefault(p["ts"] // 60 * 60, {"api": 0, "e5": 0, "e500": {}})
         b["api"] += 1
         if 500 <= p["status"] <= 599:
@@ -307,7 +316,7 @@ def metric_level(kind, value, prev):
 # ─────────────────────────────────────────────── the decision (pure) ──
 def new_state(now):
     return {"v": 1, "born": now, "last_run": None, "keys": {}, "counters": {}, "events": {}, "sent": [], "mute_until": 0, "morning_day": "",
-            "wm": 0, "day500": [], "incidents": [], "cache": {}, "soft": []}
+            "wm": 0, "day500": [], "incidents": [], "cache": {}, "soft": [], "retry_at": 0, "morning_wait": 0}
 
 
 def _observe(st, key, level, detail, now):
@@ -353,14 +362,14 @@ def _observe(st, key, level, detail, now):
     k["actual"] = new
 
 
-def _event(st, key, ident, value, now):
+def _event(st, key, ident, value, now, note=""):
     """-> how much the counter grew (an event was put to wait), 0 otherwise."""
     prev = st["counters"].get(key)
     st["counters"][key] = [ident, value]
     if prev is None or prev[0] != ident or value < prev[1]:
         return 0                                          # a new container / a counter that went back: a new starting point, not an event
     if value > prev[1]:
-        _push_event(st, key, now, value - prev[1], "счётчик вырос с %d до %d" % (prev[1], value))
+        _push_event(st, key, now, value - prev[1], note or "счётчик вырос с %d до %d" % (prev[1], value))
         return value - prev[1]
     return 0
 
@@ -373,19 +382,24 @@ def _push_event(st, key, now, n, text):
 
 
 def _all_bad(k, now):
-    """Every observation of the last 10 minutes is bad and the oldest is at least 9 minutes old: not a flicker any more."""
-    return bool(k["hist"]) and all(e[1] > 0 for e in k["hist"]) and k["hist"][0][0] <= now - BAD_WINDOW + MIN
+    """Every observation of the last 8 minutes is bad and we have looked for at least 8 minutes: not a flicker any more."""
+    return bool(k["hist"]) and k["hist"][0][0] <= now - FLAP_BAD and all(e[1] > 0 for e in k["hist"] if e[0] >= now - FLAP_BAD)
+
+
+def _shaky(st):
+    """Keys that failed at the last look and are not yet a state (one failure, or the second look has not come): the picture is not clear."""
+    return [k for k, v in sorted(st["keys"].items()) if v["actual"] == 0 and v["hist"] and v["hist"][-1][1] > 0]
 
 
 def _hard(items):
-    """A letter that carries an alarm (or a recovery from one); the rest - events and warnings - has its own smaller limit."""
-    return any(i["type"] == "up" or i["level"] == 2 for i in items)
+    """A letter that carries a NEW alarm (down, or a rise to the alarm); everything else - recoveries, repeats, events, warnings, flaps - has its own smaller limits."""
+    return any(i["type"] in ("down", "escalate") and i["level"] == 2 for i in items)
 
 
 def decide(facts, state, now):
     """(facts, previous state, time) -> (mail | None, new state). The state keeps «reported» unchanged: commit_sent() moves it after a successful send."""
     st = copy.deepcopy(state) if state else new_state(now)
-    for k in ("wm", "day500", "incidents", "cache", "sent", "soft", "counters", "events", "mute_until", "morning_day"):
+    for k in ("wm", "day500", "incidents", "cache", "sent", "soft", "counters", "events", "mute_until", "morning_day", "retry_at", "morning_wait"):
         st.setdefault(k, new_state(now)[k])
     last = st.get("last_run")
     if last is not None and now < last:                   # the clock went back: a silent new starting point
@@ -422,12 +436,16 @@ def decide(facts, state, now):
         st["wm"] = max(st["wm"], max([m for m in minutes if m < end] or [st["wm"]]))
     st["day500"] = [e for e in st["day500"] if now - e[0] <= DAY]
     st["incidents"] = [e for e in st["incidents"] if now - e[0] <= DAY]
-    killed = False
+    killed, restarted = False, []
     for key, (ident, value) in sorted(facts.get("counters", {}).items(), key=lambda kv: kv[0] == "oom:machine"):      # the machine is judged last
-        if key == "oom:machine" and killed:
-            st["counters"][key] = [ident, value]          # a container told the kill itself: «on the machine» would tell it twice
-        elif _event(st, key, ident, value, now) and key.startswith("oom:"):
-            killed = True
+        if key == "oom:machine" and (killed or facts.get("target", "prod") != "prod"):
+            st["counters"][key] = [ident, value]          # a container told the kill itself: «on the machine» would tell it twice; the machine is told by prod only (A2)
+        elif key == "oom:machine":
+            _event(st, key, ident, value, now, ("рядом перезапуск сервиса — причина, вероятно, в нём: " + ", ".join(restarted)) if restarted else "")
+        elif _event(st, key, ident, value, now):
+            killed = killed or key.startswith("oom:")
+            if key.startswith("restart:"):
+                restarted.append(name_of(key))
 
     st["events"] = {k: e for k, e in st["events"].items() if e["pending"] or now - e["last_sent"] <= EVENT_KEEP}     # the keys of 500 on paths would grow for ever
     items = []
@@ -454,14 +472,20 @@ def decide(facts, state, now):
 
     today = tk(now).strftime("%Y-%m-%d")
     morning = tk(now).hour >= MORNING_HOUR and st["morning_day"] != today and "morning" in facts
+    if morning and _shaky(st) and st["morning_wait"] < MORNING_WAIT:
+        st["morning_wait"] += 1                           # a look failed just now: the next pass makes the picture clear (or the failure a state)
+        morning = False
     st["sent"] = [t for t in st["sent"] if now - t < DAY]
-    st["soft"] = [t for t in st["soft"] if now - t < HOUR]
+    st["soft"] = [t for t in st["soft"] if now - t < DAY]
     mail = None
+    if now < st["retry_at"]:
+        return None, st                                   # a send of unclear outcome was made: the same letter is not repeated at once
     if morning:
         subject, body = render_morning(facts["morning"], st, items, now, facts.get("target", "prod"))
         mail = {"kind": "morning", "subject": subject, "body": body, "items": items, "day": today}
     elif items and now >= st["mute_until"]:
-        if sum(1 for t in st["sent"] if now - t < HOUR) < LIMIT_HOUR and len(st["sent"]) < LIMIT_DAY and (_hard(items) or len(st["soft"]) < LIMIT_SOFT):
+        soft_ok = sum(1 for t in st["soft"] if now - t < HOUR) < LIMIT_SOFT and len(st["soft"]) < LIMIT_SOFT_DAY
+        if sum(1 for t in st["sent"] if now - t < HOUR) < LIMIT_HOUR and len(st["sent"]) < LIMIT_DAY and (_hard(items) or soft_ok):
             subject, body = render_alert(items, st, now, facts.get("target", "prod"))
             mail = {"kind": "alert", "subject": subject, "body": body, "items": items}
     return mail, st
@@ -486,14 +510,15 @@ def commit_sent(state, mail, now):
             k["reported"] = it["level"]                   # a standing failure that fell to a warning is told as a warning: a new rise is then a new letter
         elif t == "flap":
             k["reported"], k["rsince"], k["flap_until"], k["flips"] = it["level"], it["since"], now + FLAP_SILENCE, []
-    if mail["kind"] == "morning":
-        st["morning_day"] = mail["day"]
     count_sent(st, mail, now)
     return st
 
 
 def count_sent(st, mail, now):
-    """The letter goes into the counters of the limits. Idempotent for one minute: main() counts it BEFORE the send, commit_sent() after it."""
+    """The letter goes into the counters of the limits (and the morning letter marks its day). Idempotent for one minute: main() counts it BEFORE the send,
+    commit_sent() after it; a clear refusal takes the counting back (main() saves the state without it)."""
+    if mail["kind"] == "morning":
+        st["morning_day"], st["morning_wait"] = mail["day"], 0
     if now not in st["sent"]:
         st["sent"].append(now)
     if mail["kind"] != "morning" and not _hard(mail["items"]) and now not in st["soft"]:
@@ -510,7 +535,8 @@ def _item_text(it, now):
     if t == "event":
         head = title if n <= 1 else "%s (%d раз)" % (title, n)
     elif t == "up":
-        head = "Восстановлено: «%s» — %s–%s (%s)" % (title, hhmm(it["since"], now), hhmm(it["until"], now), dur(it["until"] - it["since"]))
+        what = "Снова работает: " + name_of(key) if kind_of(key) == "svc" else "Восстановлено: «%s»" % title
+        head = "%s — %s–%s (%s)" % (what, hhmm(it["since"], now), hhmm(it["until"], now), dur(it["until"] - it["since"]))
     elif t == "flap":
         head = "%s — то работает, то нет; молчим по этому пункту час" % title
     elif t == "repeat":
@@ -543,15 +569,16 @@ def render_alert(items, st, now, target):
 
 def render_morning(info, st, items, now, target):
     bad = [(k, v) for k, v in sorted(st["keys"].items()) if v["actual"] > 0]
-    alarm = [k for k, v in bad if v["actual"] == 2]
     waiting = [i for i in items if i["type"] == "event" and kind_of(i["key"]) in ("gap", "oom", "restart")]           # happened, told only now
-    shaky = [k for k, v in sorted(st["keys"].items()) if v["actual"] == 0 and v["hist"] and v["hist"][-1][1] > 0]     # failed at the last look, not yet a state
-    trouble = [info_for(k)[0] for k in alarm] + [_item_text(i, now)[0] for i in waiting] + [info_for(k)[0] for k in shaky]
+    shaky = _shaky(st)                                                                                                # failed at the last look, not yet a state
+    alarm = [k for k, v in bad if v["actual"] == 2] + [k for k in shaky if st["keys"][k]["hist"][-1][1] == 2]
+    warn = [k for k, v in bad if v["actual"] == 1] + [k for k in shaky if st["keys"][k]["hist"][-1][1] == 1]
+    trouble = [info_for(k)[0] for k in alarm] + [_item_text(i, now)[0] for i in waiting]                              # the title «not all works» is about alarms only
     prefix = "[stage] " if target == "stage" else "[ALGO] "
     if trouble:
         head = "Не всё работает — " + trouble[0] + (" (и ещё %d)" % (len(trouble) - 1) if len(trouble) > 1 else "")
-    elif bad:
-        head = "Всё работает, есть предупреждения: " + "; ".join(info_for(k)[0] for k, _ in bad)
+    elif warn:
+        head = "Всё работает, есть предупреждения: " + "; ".join(info_for(k)[0] for k in warn)
     else:
         head = "Всё работает"
     lines = ["Утреннее письмо, %s по Ташкенту." % hhmm(now), ""]
@@ -631,32 +658,43 @@ def encode_subject(subject):
     return " ".join("=?utf-8?b?%s?=" % base64.b64encode(w).decode() for w in words)
 
 
+class MailExpired(Exception):                             # not an OSError: smtplib would swallow it and try the next address of the server
+    pass
+
+
 def _mail_expired(signum, frame):
-    raise TimeoutError("the letter took longer than %d s" % MAIL_TIMEOUT)
+    raise MailExpired("the letter took longer than %d s" % MAIL_TIMEOUT)
 
 
-def send_mail(cfg, subject, body, before_send=None):
-    """The only place that sends. STARTTLS on every host except the loopback (the test receiver); raises on failure. One limit for the WHOLE letter (alarm), not for
-    every exchange; `before_send` runs after the connection and the login, just before the text goes: the letter is counted there, so that a server that takes it and
-    answers late cannot let the limit of letters lag behind."""
+def send_mail(cfg, subject, body):
+    """The only place that sends -> ACCEPTED (taken; an error of QUIT after it is nothing), REFUSED (nothing went, or a clear refusal of the sender, the recipient or the
+    text) or UNCLEAR (the text was on its way and no answer came). STARTTLS on every host except the loopback (the test receiver); one alarm limit for the WHOLE letter."""
     msg = MIMEText(body, "plain", "utf-8")                # compat32 keeps the words of the subject as they are
     msg["From"], msg["To"], msg["Subject"] = cfg["from"], cfg["to"], encode_subject(subject)
     msg["Date"] = formatdate()
     msg["Message-ID"] = make_msgid(domain=cfg["from"].rpartition("@")[2] or "algolab.me")
     old = signal.signal(signal.SIGALRM, _mail_expired)
     signal.alarm(MAIL_TIMEOUT)
+    outcome, s = REFUSED, None
     try:
-        with smtplib.SMTP(cfg["host"], cfg["port"], timeout=MAIL_TIMEOUT) as s:
-            if cfg["host"] not in ("127.0.0.1", "localhost", "::1"):
-                s.starttls(context=ssl.create_default_context())
-            if cfg["user"] and cfg["password"]:
-                s.login(cfg["user"], cfg["password"])
-            if before_send:
-                before_send()
-            s.send_message(msg)
+        s = smtplib.SMTP(cfg["host"], cfg["port"], timeout=MAIL_TIMEOUT)
+        if cfg["host"] not in ("127.0.0.1", "localhost", "::1"):
+            s.starttls(context=ssl.create_default_context())
+        if cfg["user"] and cfg["password"]:
+            s.login(cfg["user"], cfg["password"])
+        outcome = UNCLEAR                                 # from here the text may be on its way
+        s.send_message(msg)
+        outcome = ACCEPTED
+        s.quit()
+    except Exception as exc:                              # before the text: refused; after the answer: accepted; in between only a clear refusal is a refusal
+        if outcome == UNCLEAR and isinstance(exc, (smtplib.SMTPResponseException, smtplib.SMTPRecipientsRefused)):
+            outcome = REFUSED
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, old)
+        if s is not None:
+            s.close()
+    return outcome
 
 
 def state_paths(home, target):
@@ -952,11 +990,11 @@ def collect(target, st, now, env_file):
         return blind, got
 
     started = time.time()
-    first = {"inspect": inspect, "external:cabinet": cabinet, "logs": logs, "disk": disk, "mem": mem}
+    first = {"inspect": inspect, "external:cabinet": cabinet, "logs": logs}
     for name, path in (("login", "/login"), ("home", "/"), ("console", "/")):
         first["external:" + name] = lambda name=name, path=path: page(name, path)
     if target == "prod":
-        first["cert"] = cert
+        first.update({"disk": disk, "mem": mem, "cert": cert})
     r1 = parallel(first, FIRST_GROUP)
     facts = {"target": target, "levels": {}, "counters": {}, "metrics": {}}
     blind, got = answers(r1, [n for n in first if n != "inspect"])
@@ -1082,13 +1120,11 @@ def run_pass(args, home):
             print("env file of %s lacks: %s" % (target, ", ".join(missing)), file=sys.stderr)
         return 3 if missing else 0
     if args.trial:
-        try:
-            send_mail(cfg, "[%s] Сторож ALGO установлен" % ("stage" if target == "stage" else "ALGO"),
-                      "Это пробное письмо: сторож (%s) поставлен и проверяет сервер каждую минуту.\nНе пришло утреннее письмо — смотреть инструкцию, строка «docker»." % target)
-        except Exception as exc:
-            print("trial letter failed: " + type(exc).__name__, file=sys.stderr)
-            return 1
-        return 0
+        got = send_mail(cfg, "[%s] Сторож ALGO установлен" % ("stage" if target == "stage" else "ALGO"),
+                        "Это пробное письмо: сторож (%s) поставлен и проверяет сервер каждую минуту.\nНе пришло утреннее письмо — смотреть инструкцию, строка «docker»." % target)
+        if got != ACCEPTED:
+            print("trial letter failed: " + got, file=sys.stderr)
+        return 0 if got == ACCEPTED else 1
     with (home / ("lock-%s" % target)).open("a+") as lock:     # nothing is written into it: cron kills a pass after 60 s and the kernel frees the lock
         if not take_lock(lock, MUTE_WAIT if args.mute is not None else 0):           # a pause waits for the pass in progress, the pass of cron does not
             if args.mute is not None:
@@ -1109,8 +1145,10 @@ def run_pass(args, home):
         if corrupt:
             facts["watch_reset"] = True
         mail, new = decide(facts, st, now)
-        saved = save_state(paths, new)
-        if not saved:
+        counted = copy.deepcopy(new)                          # the letter is counted BEFORE the text goes: a pass killed in the send has still counted it (and marked the morning)
+        if mail and cfg["to"]:
+            count_sent(counted, mail, now)
+        if not save_state(paths, counted):
             syslog.syslog(syslog.LOG_ERR, "algo-watch: the state cannot be written anywhere; no letters")
             return 1
         if mail is None:
@@ -1118,19 +1156,15 @@ def run_pass(args, home):
         if not cfg["to"]:
             log(home, "no address for letters")
             return 1
-
-        def count_before_send():                              # the letter is counted once the server has let us in, before the text goes
-            pre = copy.deepcopy(new)
-            count_sent(pre, mail, now)
-            save_state(paths, pre)
-        try:
-            send_mail(cfg, mail["subject"], mail["body"], count_before_send)
-        except Exception as exc:                              # only the kind of the error: never a value
-            log(home, "send failed: " + type(exc).__name__)
-            return 1
-        save_state(paths, commit_sent(new, mail, now))
-        log(home, "sent: " + mail["kind"] + " " + ",".join(i["key"] for i in mail["items"])[:200])
-        return 0
+        outcome = send_mail(cfg, mail["subject"], mail["body"])
+        if outcome == ACCEPTED:
+            save_state(paths, commit_sent(new, mail, now))
+            log(home, "sent: " + mail["kind"] + " " + ",".join(i["key"] for i in mail["items"])[:200])
+            return 0
+        counted["retry_at"] = now + RETRY_UNCLEAR             # perhaps sent: counted, the next try is not earlier than this
+        save_state(paths, new if outcome == REFUSED else counted)       # clearly not sent: not counted, the same letter is tried at the next pass
+        log(home, "send failed: " + outcome)
+        return 1
 
 
 if __name__ == "__main__":

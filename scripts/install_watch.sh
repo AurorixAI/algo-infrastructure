@@ -3,8 +3,8 @@
 #   scripts/install_watch.sh <prod|stage>          copy algo_watch.py to ~/algo-watch/, add one cron line, send a trial letter
 #   scripts/install_watch.sh <prod|stage> --remove remove that line (the files stay)
 # A new install (no line of the target in the crontab) starts the state of the target again; a repeat keeps it.
-# Safe to repeat: the line of the target is replaced, never duplicated. The crontab is saved first; the number of the OTHER lines before and
-# after must be equal, otherwise the saved crontab is put back and the script refuses. No address or mail key in the env file of the target -> refuses.
+# Safe to repeat: the line of the target is replaced, never duplicated. The crontab is saved first (read twice, the reads must be equal; only the text
+# «no crontab for …» is an empty crontab); the OTHER lines before and after must be equal in content, otherwise the saved crontab is put back and the script refuses. No address or mail key in the env file of the target -> refuses.
 set -euo pipefail
 TARGET="${1:-}"
 MODE="${2:-}"
@@ -19,23 +19,35 @@ if [ "$MODE" != "--remove" ]; then
   python3 "$DIR/algo_watch.py" --target "$TARGET" --check-env || { echo "refuse: no address or mail key for the letters" >&2; exit 1; }
 fi
 BACKUP="$DIR/crontab.before.$(date +%Y%m%d%H%M%S)"
-crontab -l > "$BACKUP" 2>/dev/null || : > "$BACKUP"
-others() { grep -v -F "$MARK" "$1" | grep -c . || true; }
-BEFORE="$(others "$BACKUP")"
+# «no crontab» is an answer only with the text of crontab itself; any other failure (a busy spool, no rights) is not an empty crontab: refuse, change nothing.
+read_cron() {   # $1 = file
+  local err rc=0
+  err="$(crontab -l 2>&1 >"$1")" || rc=$?
+  if [ "$rc" != 0 ]; then
+    case "$err" in *"no crontab for "*) : > "$1" ;; *) echo "refuse: crontab -l failed ($rc); nothing changed" >&2; exit 1 ;; esac
+  fi
+}
+read_cron "$BACKUP"
+SECOND="$(mktemp "$DIR/crontab.second.XXXXXX")"
+read_cron "$SECOND"
+if ! cmp -s "$BACKUP" "$SECOND"; then rm -f "$SECOND"; echo "refuse: two reads of the crontab differ; nothing changed" >&2; exit 1; fi
+rm -f "$SECOND"
+others() { grep -v -F "$MARK" "$1" || true; }          # the CONTENT of the other lines (the cleaning and both reconciliations of money are there), not their number
 HAD="$(grep -c -F "$MARK" "$BACKUP" || true)"
 NEW="$(mktemp "$DIR/crontab.new.XXXXXX")"
-grep -v -F "$MARK" "$BACKUP" > "$NEW" || true
+others "$BACKUP" > "$NEW"
 [ "$MODE" = "--remove" ] || echo "$LINE" >> "$NEW"
 crontab "$NEW"
 AFTER_FILE="$(mktemp "$DIR/crontab.after.XXXXXX")"
-crontab -l > "$AFTER_FILE" 2>/dev/null || : > "$AFTER_FILE"
-AFTER="$(others "$AFTER_FILE")"
-rm -f "$NEW" "$AFTER_FILE"
-if [ "$BEFORE" != "$AFTER" ]; then
+read_cron "$AFTER_FILE"
+if [ "$(others "$BACKUP")" != "$(others "$AFTER_FILE")" ]; then
   crontab "$BACKUP"
-  echo "refuse: other crontab lines changed ($BEFORE -> $AFTER); the saved crontab is back ($BACKUP)" >&2
+  rm -f "$NEW" "$AFTER_FILE"
+  echo "refuse: other crontab lines changed; the saved crontab is back ($BACKUP)" >&2
   exit 1
 fi
+AFTER="$(others "$AFTER_FILE" | grep -c . || true)"
+rm -f "$NEW" "$AFTER_FILE"
 if [ "$MODE" = "--remove" ]; then
   echo "removed the line of $TARGET; other lines: $AFTER; saved: $BACKUP"
   exit 0

@@ -16,7 +16,7 @@ SCRIPTS = ROOT / "scripts"
 
 FAKE_CRONTAB = r'''#!/bin/sh
 f="$HOME/cron.txt"
-if [ "$1" = "-l" ]; then [ -f "$f" ] && cat "$f" && exit 0; echo "no crontab" >&2; exit 1; fi
+if [ "$1" = "-l" ]; then [ -f "$f" ] && cat "$f" && exit 0; echo "no crontab for algo" >&2; exit 1; fi
 if [ -n "$FAKE_CRON_BREAK" ] && grep -q algo-watch "$1"; then tail -n +2 "$1" > "$f"; else cp "$1" "$f"; fi
 '''
 FAKE_SSH = r'''#!/bin/sh

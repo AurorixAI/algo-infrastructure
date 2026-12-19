@@ -17,6 +17,9 @@ LINE="* * * * * timeout -k 5 55 python3 $DIR/algo_watch.py --target $TARGET >/de
 mkdir -p "$DIR"
 if [ "$MODE" != "--remove" ]; then
   cp "$HERE/algo_watch.py" "$DIR/algo_watch.py"
+  echo "--- what the watchman sees right now (--facts; exit 1 does not stop the install) ---"
+  python3 "$DIR/algo_watch.py" --target "$TARGET" --facts || echo "сейчас не в порядке: смотрите строки выше (ключ — уровень — слова); установка продолжается" >&2
+  echo "--- end of facts ---"
   python3 "$DIR/algo_watch.py" --target "$TARGET" --check-env || { echo "refuse: no address or mail key for the letters" >&2; exit 1; }
 fi
 BACKUP="$DIR/crontab.before.$(date +%Y%m%d%H%M%S)"

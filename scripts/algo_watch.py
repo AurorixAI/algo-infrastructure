@@ -826,18 +826,29 @@ def collect(target, st, now, env_file):
     UA = "algo-watch/1"
 
     def inspect():
-        fmt = "{{.Name}}|{{.Id}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}|{{.RestartCount}}"
         try:
-            rc, out, err = run(["docker", "inspect", "-f", fmt] + names, 12)
+            rc, out, err = run(["docker", "inspect"] + names, 12)          # the whole JSON, no -f template: a typed answer calls the field `ID`, the raw one lacks `State.Health` of a container without HEALTHCHECK
         except (subprocess.TimeoutExpired, OSError):
             return {"levels": {"docker": (2, "docker не ответил за 12 секунд")}}
+        dead = {"levels": {"docker": (2, "docker не отвечает на запросы")}}
+        if out.strip():
+            try:
+                data = json.loads(out)
+            except ValueError:
+                return dead                               # a cut or garbled answer is not «no containers»
+            if not isinstance(data, list):
+                return dead
+        elif rc != 0 and "No such" in err:                # «No such object» is an answer of docker: the containers are not there
+            data = []
+        else:
+            return dead
         rows = {}
-        for line in out.splitlines():
-            p = line.strip().split("|")
-            if len(p) == 5:
-                rows[p[0].lstrip("/")] = p
-        if not rows and rc != 0 and "No such" not in err:                      # «No such object» is an answer of docker: the containers are not there
-            return {"levels": {"docker": (2, "docker не отвечает на запросы")}}
+        for o in data:
+            if not isinstance(o, dict) or not isinstance(o.get("Name"), str):
+                continue
+            state = o.get("State") if isinstance(o.get("State"), dict) else {}
+            health = state.get("Health") if isinstance(state.get("Health"), dict) else {}      # no key, or null: a container without HEALTHCHECK
+            rows[o["Name"].lstrip("/")] = [o["Name"], str(o.get("Id", "")), str(state.get("Status", "")), str(health.get("Status") or ""), o.get("RestartCount") or 0]
         lv, ct = {"docker": (0, "docker отвечает")}, {}
         for n in names:
             s = short(n, target)
@@ -1112,6 +1123,7 @@ def main(argv=None):
     ap.add_argument("--mute", type=int, help="minutes (<= 120): count the facts, send nothing")
     ap.add_argument("--env-file")
     ap.add_argument("--check-env", action="store_true", help="exit 3 when the env file lacks the address or the mail key (used by install_watch.sh)")
+    ap.add_argument("--facts", action="store_true", help="one pass: print the levels, send nothing, write nothing, no lock (used before the install); exit 1 when something is not in order")
     ap.add_argument("--trial", action="store_true", help="send the trial letter and exit")
     ap.add_argument("--now", type=int, help="epoch seconds instead of the clock (for tests)")
     args = ap.parse_args(argv)
@@ -1128,12 +1140,31 @@ def main(argv=None):
         return 1
 
 
+def print_facts(target, now, env_file, cfg):
+    """OPS-7: one pass for the person who installs: what the watchman sees right now. Nothing is written, no letter, no lock; no secret value is printed."""
+    started = time.time()
+    facts = collect(target, new_state(now), now, env_file)
+    levels = facts["levels"]
+    print("проход занял %.1f с" % (time.time() - started))
+    bad = sorted((k, v) for k, v in levels.items() if v[0] != 0)
+    for key, (level, words) in bad:
+        print("%s — %d — %s" % (key, level, words))
+    if not bad:
+        print("все уровни ноль")
+    print("слепые проверки (blind:*): " + (", ".join(sorted(k for k in levels if k.startswith("blind:") and levels[k][0] != 0)) or "нет"))
+    print("адрес для писем: " + ("есть" if cfg["to"] else "нет"))
+    print("ключ почты: " + ("есть" if cfg["password"] else "нет"))
+    return 0 if not bad and cfg["to"] else 1
+
+
 def run_pass(args, home):
     target, now = args.target, args.now or int(time.time())
-    home.mkdir(parents=True, exist_ok=True)
-    paths = state_paths(home, target)
     env_file = args.env_file or ENV_FILE[target]
     cfg = mail_config(env_file, os.environ)
+    if args.facts:
+        return print_facts(target, now, env_file, cfg)       # before anything is created in the home folder
+    home.mkdir(parents=True, exist_ok=True)
+    paths = state_paths(home, target)
 
     if args.check_env:
         missing = [n for n, k in (("SMTP_USER", "user"), ("SMTP_PASSWORD", "password"), ("WATCH_EMAIL or ADMIN_NOTIFICATION_EMAIL", "to")) if not cfg[k]]

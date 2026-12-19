@@ -38,6 +38,7 @@ from datetime import datetime
 from pathlib import Path
 
 import importlib.util
+import sys
 
 SPEC = importlib.util.spec_from_file_location("algo_watch", Path(__file__).resolve().parents[1] / "scripts" / "algo_watch.py")
 W = importlib.util.module_from_spec(SPEC)
@@ -470,11 +471,15 @@ class Words(unittest.TestCase):
         self.assertTrue(mail["subject"].startswith("[stage] "))
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from watch_docker_fake import inspect_answer  # noqa: E402
+
+
 class FakeRun:
     """A replacement of W.run for collect(): answers like the machine does; `slow` = {marker of the command: seconds} makes a call hang; `fail` = markers that answer with an error."""
 
-    def __init__(self, slow=None, fail=(), nodb_bad=()):
-        self.slow, self.fail, self.nodb_bad, self.calls = slow or {}, set(fail), set(nodb_bad), []
+    def __init__(self, slow=None, fail=(), nodb_bad=(), **docker):
+        self.slow, self.fail, self.nodb_bad, self.calls, self.docker = slow or {}, set(fail), set(nodb_bad), [], docker     # docker: down=, missing=, unhealthy=, dead= ... (tests/watch_docker_fake.py)
 
     def __call__(self, cmd, timeout, text=None):
         import subprocess
@@ -487,7 +492,7 @@ class FakeRun:
             if marker in line:
                 return 1, "", "error"
         if cmd[:2] == ["docker", "inspect"]:
-            return 0, "".join("/%s|%s-id|running|healthy|0\n" % (n, n) for n in cmd[4:]), ""
+            return inspect_answer(cmd[2:], **self.docker)
         if cmd[:2] == ["docker", "exec"] and "curl" in cmd:
             svc = cmd[2].split("-")[-1]
             return 0, ('{"status":"ok"}\n200' if svc == "content" else "x\n200") if svc not in self.nodb_bad else "x\n503", ""

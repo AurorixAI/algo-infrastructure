@@ -32,15 +32,10 @@ d = os.environ["FAKE_DIR"]
 st = json.load(open(d + "/state.json"))
 a = sys.argv[1:]
 if a[0] == "inspect":
-    names = a[3:]
-    for n in names:
-        if n in st.get("missing", []):
-            sys.stderr.write("Error: No such object: %%s\n" %% n); continue
-        if st.get("docker_dead"):
-            sys.stderr.write("Cannot connect to the Docker daemon\n"); sys.exit(1)
-        down = n in st.get("down", [])
-        print("/%%s|%%s-id|%%s|%%s|%%d" %% (n, n, "exited" if down else "running", "" if down else "healthy", st.get("restarts", {}).get(n, 0)))
-    sys.exit(1 if st.get("docker_dead") or st.get("missing") else 0)
+    sys.path.insert(0, %(tests)r)
+    from watch_docker_fake import inspect_answer
+    rc, out, err = inspect_answer(a[1:], down=st.get("down", []), missing=st.get("missing", []), restarts=st.get("restarts", {}), dead=bool(st.get("docker_dead")))
+    sys.stdout.write(out); sys.stderr.write(err); sys.exit(rc)
 if a[0] == "exec" and "curl" in a:
     svc = a[1].split("-")[-1]
     if svc in st.get("nodb_down", []):
@@ -175,7 +170,7 @@ class E2E(unittest.TestCase):
         py = sys.executable
         for name, body in (("docker", FAKE_DOCKER), ("curl", FAKE_CURL), ("openssl", FAKE_OPENSSL), ("df", FAKE_DF), ("free", FAKE_FREE)):
             p = self.bin / name
-            p.write_text(body % {"py": py})
+            p.write_text(body % {"py": py, "tests": str(Path(__file__).resolve().parent)})
             p.chmod(0o755)
         self.env_file = r / "env"
         self.env_file.write_text("SMTP_USER=watch-user\nSMTP_PASSWORD='%s'\nADMIN_NOTIFICATION_EMAIL=owner@example.test\n" % SECRET)

@@ -50,7 +50,7 @@ class Inspect(unittest.TestCase):
             o = json.loads((FIX / ("inspect_%s.json" % name)).read_text())[0]
             self.assertEqual(("Health" in o["State"]), has_health, name)
             self.assertTrue({"Id", "Name", "RestartCount", "State"} <= set(o), name)
-            self.assertRegex(o["Id"], "^[0-9a-f]{40,64}$")
+            self.assertRegex(o["Id"], "^[0-9a-f]{64}$")
 
     def test_the_call_asks_for_json_without_a_template(self):
         fake = T.FakeRun()

@@ -23,7 +23,7 @@ def inspect_answer(argv, down=(), missing=(), restarts=None, nohealth=None, unhe
     objs, err = [], ""
     for n in names:
         if n in missing:
-            err += "Error: No such object: %s\n" % n
+            err += "error: no such object: %s\n" % n
             continue
         kind = "stopped" if n in down else "no_healthcheck" if no_check(n) else "with_healthcheck"
         o = _load(kind)
@@ -37,4 +37,4 @@ def inspect_answer(argv, down=(), missing=(), restarts=None, nohealth=None, unhe
         objs.append(o)
     if template is not None:
         return (1 if err else 0), "".join("%s|%s|%s|%s|%s\n" % (o["Name"], o["Id"], o["State"]["Status"], o["State"].get("Health", {}).get("Status", ""), o["RestartCount"]) for o in objs), err
-    return (1 if err else 0), json.dumps(objs, indent=4) + "\n", err
+    return (1 if err else 0), json.dumps(objs, indent=4) + "\n", err      # nothing found: stdout is `[]` + newline, like Docker 29.6.1

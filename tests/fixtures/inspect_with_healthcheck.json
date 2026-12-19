@@ -1,13 +1,9 @@
 [
  {
-  "Id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-  "Created": "2026-12-10T05:00:00.000000000Z",
-  "Path": "/docker-entrypoint.sh",
-  "Args": [
-   "nginx",
-   "-g",
-   "daemon off;"
-  ],
+  "Id": "55e9d4ff7d814dc51261b5a748c376828713720a635671bd203ed944121ff2d7",
+  "Created": "2026-12-19T09:49:07.526149773Z",
+  "Name": "/algo-preview-auth-db",
+  "RestartCount": 0,
   "State": {
    "Status": "running",
    "Running": true,
@@ -15,46 +11,22 @@
    "Restarting": false,
    "OOMKilled": false,
    "Dead": false,
-   "Pid": 1234,
+   "Pid": 1754892,
    "ExitCode": 0,
    "Error": "",
-   "StartedAt": "2026-12-10T05:00:01.000000000Z",
+   "StartedAt": "2026-12-19T09:49:08.516123703Z",
    "FinishedAt": "0001-01-01T00:00:00Z",
    "Health": {
     "Status": "healthy",
     "FailingStreak": 0,
     "Log": [
      {
-      "Start": "2026-12-19T01:00:00Z",
-      "End": "2026-12-19T01:00:01Z",
+      "Start": "2026-12-19T17:38:11.576350964+05:00",
+      "End": "2026-12-19T17:38:11.62777353+05:00",
       "ExitCode": 0,
-      "Output": "ok"
+      "Output": "/var/run/postgresql:5432 - accepting connections\n"
      }
     ]
-   }
-  },
-  "Image": "sha256:abababababababababababababababababababababababababababababababab",
-  "Name": "/algo-staging-auth",
-  "RestartCount": 0,
-  "Driver": "overlayfs",
-  "Platform": "linux",
-  "HostConfig": {
-   "NetworkMode": "algo",
-   "RestartPolicy": {
-    "Name": "unless-stopped",
-    "MaximumRetryCount": 0
-   }
-  },
-  "Config": {
-   "Hostname": "0123456789ab",
-   "Image": "example/image:tag",
-   "Labels": {}
-  },
-  "NetworkSettings": {
-   "Networks": {
-    "algo": {
-     "IPAddress": "172.18.0.2"
-    }
    }
   }
  }

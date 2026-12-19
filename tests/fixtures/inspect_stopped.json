@@ -18,8 +18,8 @@
    "Pid": 0,
    "ExitCode": 137,
    "Error": "",
-   "StartedAt": "2026-12-10T05:00:01.000000000Z",
-   "FinishedAt": "2026-12-19T01:00:00.000000000Z"
+   "StartedAt": "2026-10-29T17:28:22.171806042Z",
+   "FinishedAt": "0001-01-01T00:00:00Z"
   },
   "Image": "sha256:abababababababababababababababababababababababababababababababab",
   "Name": "/algo-staging-exam",

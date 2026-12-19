@@ -838,7 +838,7 @@ def collect(target, st, now, env_file):
                 return dead                               # a cut or garbled answer is not «no containers»
             if not isinstance(data, list):
                 return dead
-        elif rc != 0 and "No such" in err:                # «No such object» is an answer of docker: the containers are not there
+        elif rc != 0 and "no such" in err.lower():                # «No such object» is an answer of docker: the containers are not there
             data = []
         else:
             return dead

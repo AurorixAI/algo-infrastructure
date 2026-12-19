@@ -50,7 +50,7 @@ class Inspect(unittest.TestCase):
             o = json.loads((FIX / ("inspect_%s.json" % name)).read_text())[0]
             self.assertEqual(("Health" in o["State"]), has_health, name)
             self.assertTrue({"Id", "Name", "RestartCount", "State"} <= set(o), name)
-            self.assertEqual(len(o["Id"]), 64)
+            self.assertRegex(o["Id"], "^[0-9a-f]{40,64}$")
 
     def test_the_call_asks_for_json_without_a_template(self):
         fake = T.FakeRun()
@@ -95,7 +95,7 @@ class Inspect(unittest.TestCase):
     def test_empty_cut_or_garbled_answers_are_docker_that_does_not_answer_not_no_containers(self):
         full = inspect_answer([PRE + "auth", PRE + "nginx"])[1]
         for label, answer in (("empty rc1", (1, "", "")), ("empty rc0", (0, "", "")), ("cut rc0", (0, full[:len(full) // 2], "")),
-                              ("cut rc1 with No such", (1, full[:len(full) // 2], "Error: No such object: x\n")), ("garbage", (0, "<html>", "")),
+                              ("cut rc1 with No such", (1, full[:len(full) // 2], "error: no such object: x\n")), ("garbage", (0, "<html>", "")),
                               ("object not list", (0, "{}", "")), ("rc1 other error", (1, "", "permission denied"))):
             with self.subTest(label):
                 facts = self.collect(replaced(T.FakeRun(), answer))
@@ -103,9 +103,13 @@ class Inspect(unittest.TestCase):
                 self.assertFalse([k for k in facts["levels"] if k.startswith("svc:")])
 
     def test_no_container_at_all_is_still_no_containers(self):
-        facts = self.collect(replaced(T.FakeRun(), (1, "", "Error: No such object: a\nError: No such object: b\n")))
-        self.assertEqual(facts["levels"]["docker"][0], 0)
-        self.assertEqual(facts["levels"]["svc:auth"], (2, "контейнеров нет"))
+        gone = "error: no such object: a\nerror: no such object: b\n"
+        self.assertEqual(inspect_answer([PRE + "auth"], missing=[PRE + "auth"]), (1, "[]\n", "error: no such object: %sauth\n" % PRE))      # Docker 29.6.1
+        for label, out in (("[] as the real one", "[]\n"), ("empty stdout", "")):
+            with self.subTest(label):
+                facts = self.collect(replaced(T.FakeRun(), (1, out, gone)))
+                self.assertEqual(facts["levels"]["docker"][0], 0)
+                self.assertEqual(facts["levels"]["svc:auth"], (2, "контейнеров нет"))
 
     def test_json_with_health_null_and_odd_fields_does_not_break(self):
         o = json.loads((FIX / "inspect_no_healthcheck.json").read_text())

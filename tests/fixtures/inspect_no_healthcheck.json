@@ -1,13 +1,9 @@
 [
  {
-  "Id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-  "Created": "2026-12-10T05:00:00.000000000Z",
-  "Path": "/docker-entrypoint.sh",
-  "Args": [
-   "nginx",
-   "-g",
-   "daemon off;"
-  ],
+  "Id": "06c35d09384d5bf3e2a80fc9f49ff60ef12dce26675a6853490238d0d6dd413c",
+  "Created": "2026-10-29T17:28:21.712099657Z",
+  "Name": "/algo-staging-nginx",
+  "RestartCount": 0,
   "State": {
    "Status": "running",
    "Running": true,
@@ -15,35 +11,11 @@
    "Restarting": false,
    "OOMKilled": false,
    "Dead": false,
-   "Pid": 1234,
+   "Pid": 732325,
    "ExitCode": 0,
    "Error": "",
-   "StartedAt": "2026-12-10T05:00:01.000000000Z",
+   "StartedAt": "2026-10-29T17:28:22.171806042Z",
    "FinishedAt": "0001-01-01T00:00:00Z"
-  },
-  "Image": "sha256:abababababababababababababababababababababababababababababababab",
-  "Name": "/algo-staging-nginx",
-  "RestartCount": 0,
-  "Driver": "overlayfs",
-  "Platform": "linux",
-  "HostConfig": {
-   "NetworkMode": "algo",
-   "RestartPolicy": {
-    "Name": "unless-stopped",
-    "MaximumRetryCount": 0
-   }
-  },
-  "Config": {
-   "Hostname": "0123456789ab",
-   "Image": "example/image:tag",
-   "Labels": {}
-  },
-  "NetworkSettings": {
-   "Networks": {
-    "algo": {
-     "IPAddress": "172.18.0.2"
-    }
-   }
   }
  }
 ]

@@ -500,7 +500,7 @@ class Small(unittest.TestCase):
 
     def test_20c_no_container_of_the_target_at_all_is_not_a_docker_that_does_not_answer(self):
         fake = T.FakeRun()
-        none = lambda cmd, timeout, text=None: (1, "", "".join("Error: No such object: %s\n" % n for n in cmd[2:])) if cmd[:2] == ["docker", "inspect"] else fake(cmd, timeout, text)
+        none = lambda cmd, timeout, text=None: (1, "", "".join("error: no such object: %s\n" % n for n in cmd[2:])) if cmd[:2] == ["docker", "inspect"] else fake(cmd, timeout, text)
         facts, _ = T.Collect().collect(none)
         self.assertNotIn("docker", {k: v for k, v in facts["levels"].items() if v[0] == 2})
         self.assertEqual(facts["levels"]["svc:auth"], (2, "контейнеров нет"))

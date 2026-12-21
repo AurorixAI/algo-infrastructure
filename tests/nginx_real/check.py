@@ -43,6 +43,7 @@ QUIET = float(os.environ.get("RL1_QUIET", "3"))      # seconds of silence before
 
 HOST_APP, HOST_STAGE, HOST_APEX = "app.algolab.me", "stage.algolab.me", "algolab.me"
 STUB_NAMES = [f"algo-{stack}-{svc}" for stack in ("staging", "preview") for svc in ("frontend", "auth", "diagnostic", "exam", "content", "landing")]
+STUB_NAMES.append("algo-preview-frontend-uz")             # UZ-INFRA: the second container of the screens (stage); the stub answers for it too
 STUB_PORTS = (8000, 8002, 8003, 8004, 3000, 5000)
 STUB_CONF = """worker_processes 1;
 events { worker_connections 4096; }
@@ -149,16 +150,16 @@ class Client:
         return http.client.HTTPSConnection("127.0.0.1", self.port, context=self.ctx, timeout=30)
 
     @staticmethod
-    def _do(conn, host, path, method="GET"):
-        conn.request(method, path, headers={"Host": host})
+    def _do(conn, host, path, method="GET", cookie=None):
+        conn.request(method, path, headers=dict({"Host": host}, **({"Cookie": cookie} if cookie else {})))
         r = conn.getresponse()
         r.read()
         return r.status, {k.lower(): v for k, v in r.getheaders()}
 
-    def get(self, host, path, method="GET"):
+    def get(self, host, path, method="GET", cookie=None):
         conn = self.conn()
         try:
-            st, hd = self._do(conn, host, path, method)
+            st, hd = self._do(conn, host, path, method, cookie)
             return st, hd, None
         finally:
             conn.close()
@@ -395,6 +396,20 @@ class Identity(unittest.TestCase):
         for f in HOSTS:
             status, b, h = self.ask(f.host, "/api/v1/students/%s/exam-history" % U)
             self.assertEqual((status, h.get("x-rl-upstream"), b["modifier"]), (200, "8003", "~"))
+
+    def test_the_cookie_of_the_language_changes_nothing_but_the_container_of_the_screens(self):
+        """UZ-INFRA: with `algo_lang=uz` every path of the inventory lands in the SAME block as without it (the cookie is read only by the three blocks of the screens,
+        and they proxy to the screens port); the host of production ignores the cookie."""
+        paths = [(A + "me", 8000), (A + "login", 8000), (A + "diagnostic/abc", 8000), ("/api/v1/exams/x", 8003), ("/api/v1/diagnostic/x", 8002),
+                 ("/", 3000), ("/e/ABC", 3000), ("/d/ABC", 3000), ("/_next/static/chunks/a.js", 3000), ("/login", 3000)]
+        for host in (HOST_STAGE, HOST_APP):
+            for path, port in paths:
+                plain = self.client.get(host, path)
+                uz = self.client.get(host, path, cookie="algo_lang=uz")
+                self.assertEqual((plain[0], plain[1].get("x-rl-block"), plain[1].get("x-rl-upstream")), (uz[0], uz[1].get("x-rl-block"), uz[1].get("x-rl-upstream")), "%s %s" % (host, path))
+                self.assertEqual(uz[1].get("x-rl-upstream"), str(port), "%s %s" % (host, path))
+        for path in ("/", "/e/ABC", "/_next/static/chunks/a.js"):                  # the blocks that choose the container are the same three on stage
+            self.assertEqual(self.registry[int(self.client.get(HOST_STAGE, path, cookie="algo_lang=uz")[1]["x-rl-block"])]["zone"], None)
 
     def test_the_support_attachment_block_is_not_taken_over_by_the_new_login_expression(self):
         for f in HOSTS:

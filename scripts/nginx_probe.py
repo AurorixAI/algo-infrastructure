@@ -22,6 +22,8 @@ BASE_REF = os.environ.get("PROBE_BASE_REF", "origin/CEO")
 CONF_DIR = Path(os.environ.get("PROBE_CONF_DIR", str(REPO / "nginx" / "conf.d")))
 WORK = Path(os.environ.get("PROBE_WORK", str(REPO.parent / "artifacts" / "money1-stage" / ".cache" / "r1-infra" / "probe")))
 NGINX, STUB, NET = "r1i-nginx", "r1i-stub", "r1i-net"
+STUB_UZ, DEAD_UZ, FILLER = "r1i-stub-uz", "r1i-uzdead", "r1i-filler"          # UZ-INFRA: the Uzbek container of the screens, a «present but not listening» one, an IP holder
+UZ_NAME = "algo-preview-frontend-uz"
 FILES = ("preview.conf", "staging-apex-landing.conf", "staging.conf")
 
 APP, STAGE, APEX, CONSOLE, CONSOLE_STAGE = "app.algolab.me", "stage.algolab.me", "algolab.me", "console.algolab.me", "console.stage.algolab.me"
@@ -52,7 +54,7 @@ def docker(*args, check_rc=True, timeout=180):
 
 
 def cleanup():
-    for c in (NGINX, STUB):
+    for c in (NGINX, STUB, STUB_UZ, DEAD_UZ, FILLER):
         subprocess.run(["docker", "rm", "-f", c], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     subprocess.run(["docker", "network", "rm", NET], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -60,7 +62,7 @@ def cleanup():
 # ── the stub of all services ───────────────────────────────────────────────────────────────────────────────────────────
 PORTS = (8000, 8002, 8003, 8004, 3000, 5000)
 NAMES = ["algo-%s-%s" % (s, v) for s in ("staging", "preview") for v in ("frontend", "auth", "diagnostic", "exam", "content", "landing")]
-H = ('add_header X-Seen-Request-ID $http_x_request_id always; add_header X-Stub-Rid $request_id always; '
+H = ('add_header X-Stub-Who ru always; add_header X-Seen-Request-ID $http_x_request_id always; add_header X-Stub-Rid $request_id always; '
      'add_header X-Stub-Port $server_port always; add_header X-Stub-Uri $request_uri always;')
 
 
@@ -70,6 +72,7 @@ def stub_conf():
 events { worker_connections 4096; }
 http {
     access_log off;
+    client_max_body_size 10m;
     default_type text/plain;
     server {
         %s
@@ -79,13 +82,38 @@ http {
         location = /api/v1/auth/org/report.pdf { default_type application/pdf; %s try_files /big.pdf =404; }
         location = /pre-gz.js { default_type application/javascript; add_header Content-Encoding gzip always; %s try_files /pre.bin =404; }
         location ~ /diagnostic/LONGWAIT { add_header Retry-After 60 always; %s return 429 "slow down\\n"; }
+        location = /_next/static/chunks/uzonly.js { %s return 404 "ru has no such file\\n"; }
+        location = /app500 { %s return 500 "app 500 ru\\n"; }
+        location = /app502 { %s return 502 "app 502 ru\\n"; }
         location ^~ /_next/static/missing/ { %s return 404 "no such file\\n"; }
         location ^~ /_next/static/ { add_header Cache-Control "public, max-age=31536000, immutable" always; %s return 200 "static host=$host uri=$uri\\n"; }
         location ^~ /_next/ { add_header Cache-Control "public, max-age=31536000, immutable" always; %s return 200 "next host=$host uri=$uri\\n"; }
         location / { %s return 200 "ok host=$host method=$request_method\\n"; }
     }
 }
-""" % (listens, H, H, H, H, H, H, H, H, H)
+""" % (listens, H, H, H, H, H, H, H, H, H, H, H, H)
+
+
+def stub_uz_conf():
+    """UZ-INFRA: the Uzbek container of the screens: answers on 3000 only and says `uz` in every answer."""
+    hh = H.replace("X-Stub-Who ru", "X-Stub-Who uz")
+    return """worker_processes 1;
+events { worker_connections 1024; }
+http {
+    access_log off;
+    default_type text/plain;
+    client_max_body_size 10m;
+    server {
+        listen 3000;
+        location = /_next/static/chunks/ruonly.js { %s return 404 "uz has no such file\\n"; }
+        location = /app500 { %s return 500 "app 500 uz\\n"; }
+        location = /app502 { %s return 502 "app 502 uz\\n"; }
+        location ^~ /_next/static/missing/ { %s return 404 "no such file\\n"; }
+        location ^~ /_next/static/ { add_header Cache-Control "public, max-age=31536000, immutable" always; %s return 200 "uz-static host=$host uri=$uri\\n"; }
+        location / { %s return 200 "uz-ok host=$host method=$request_method\\n"; }
+    }
+}
+""" % (hh, hh, hh, hh, hh, hh)
 
 
 # ── HTTP client ────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -206,6 +234,7 @@ def start_rig():
     (WORK / "stub").mkdir()
     (WORK / "alias-log").mkdir()
     (WORK / "stub.conf").write_text(stub_conf())
+    (WORK / "stub-uz.conf").write_text(stub_uz_conf())
     big = json.dumps({"items": [{"id": i, "name": "row-%d" % i, "note": "x" * 20} for i in range(200)]})
     (WORK / "stub" / "big.json").write_text(big)
     (WORK / "stub" / "small.json").write_text('{"ok":true}')
@@ -218,6 +247,16 @@ def start_rig():
     aliases = [x for n in NAMES for x in ("--network-alias", n)]
     docker("run", "-d", "--name", STUB, "--network", NET, *aliases, "-v", "%s:/etc/nginx/nginx.conf:ro" % (WORK / "stub.conf"),
            "-v", "%s:/stub:ro" % (WORK / "stub"), IMAGE)
+    start_uz()
+
+
+def start_uz():
+    docker("run", "-d", "--name", STUB_UZ, "--network", NET, "--network-alias", UZ_NAME, "-v", "%s:/etc/nginx/nginx.conf:ro" % (WORK / "stub-uz.conf"), IMAGE)
+
+
+def stop_uz():
+    for c in (STUB_UZ, DEAD_UZ):
+        docker("rm", "-f", c, check_rc=False)
 
 
 def nginx_t(conf_dir, label):
@@ -358,7 +397,7 @@ def run_request_id_and_logs(cl):
         j = {}
     need = ("time", "request_id", "host", "method", "uri", "status", "request_time", "bytes", "upstream_connect_time", "upstream_header_time", "upstream_response_time")
     check("журнал stage (JSON): прежние поля на месте, времена upstream добавлены, request_id = X-Request-ID", "ключи %s; uri замаскирован" % ", ".join(need),
-          (jl or "строка не найдена")[:200], all(k in j for k in need) and j.get("request_id") == rid2 and "[redacted]" in j.get("uri", "") and list(j)[-4:-1] == ["upstream_connect_time", "upstream_header_time", "upstream_response_time"])
+          (jl or "строка не найдена")[:200], all(k in j for k in need) and j.get("request_id") == rid2 and "[redacted]" in j.get("uri", "") and list(j)[-5:-2] == ["upstream_connect_time", "upstream_header_time", "upstream_response_time"] and list(j)[-2:] == ["cache", "frontend"])
     full = logs()
     n = full.count(CODE) + full.count(CODE2) + full.count("/password-links/x")
     check("коды из путей не попали ни в журнал, ни в error.log за весь прогон (залпы, отказы)", "0 вхождений ABCDEFGH / XXXXXXXX / password-links/x", "вхождений: %d" % n, n == 0)
@@ -440,6 +479,145 @@ def run_headers_everywhere(cl):
               "потеряно: %s; статусы %s" % (miss or "ничего", {k: v.status for k, v in kinds.items()}), not miss)
 
 
+# ── UZ-INFRA: two containers of the screens, chosen by the cookie `algo_lang` ──────────────────────────────────────────
+def who(r):
+    return r.one("x-stub-who")
+
+
+def ck(v):
+    return {"Cookie": v}
+
+
+def post_big(cl, host, path, size, headers=None):
+    c = cl.conn()
+    try:
+        hd = {"Host": host, "Content-Type": "application/octet-stream"}
+        hd.update(headers or {})
+        c.request("POST", path, headers=hd, body=b"x" * size)
+        r = c.getresponse()
+        r.read()
+        return r.status, r.getheader("x-stub-port")
+    finally:
+        c.close()
+
+
+def frontend_lines(match):
+    """the journal lines (JSON, stage) whose uri contains `match` -> the field `frontend` of each, in order."""
+    time.sleep(0.8)
+    out = []
+    for l in logs().splitlines():
+        if l.startswith("{") and match in l:
+            try:
+                out.append(json.loads(l).get("frontend"))
+            except Exception:
+                pass
+    return out
+
+
+def run_uz_routing(cl):
+    print("\n── UZ-INFRA: выбор контейнера экранов по куке algo_lang (оба контейнера живы) ──", flush=True)
+    quiet(1)
+    cases = [("без куки", {}, "ru"), ("algo_lang=ru", ck("algo_lang=ru"), "ru"), ("algo_lang=uz", ck("algo_lang=uz"), "uz"), ("мусор algo_lang=klingon", ck("algo_lang=klingon"), "ru"),
+             ("пустая algo_lang=", ck("algo_lang="), "ru"), ("UZ заглавными (map не различает регистр)", ck("algo_lang=UZ"), "uz"), ("uzbek / uz1 (не слово uz)", ck("algo_lang=uzbek"), "ru"), ("чужая кука с похожим именем xalgo_lang=uz", ck("xalgo_lang=uz"), "ru"),
+             ("uz среди других кук", ck("a=b; algo_lang=uz; c=d"), "uz"), ("uz; ru (дважды, первая uz)", ck("algo_lang=uz; algo_lang=ru"), "uz"),
+             ("ru; uz (дважды, первая ru)", ck("algo_lang=ru; algo_lang=uz"), "ru")]
+    for path, what in (("/", "страница"), ("/e/" + CODE2, "код экзамена"), ("/d/" + CODE2, "код диагностики"), ("/_next/static/chunks/route-1.js", "статика")):
+        got = [(n, who(cl.req(STAGE, path, headers=h)), w) for n, h, w in cases]
+        bad = [(n, g, w) for n, g, w in got if g != w]
+        check("stage %s: кука -> контейнер" % what, "%d вариантов куки: пустая/ru/мусор/uzbek/чужая -> ru; uz и UZ -> uz (и первая из двух)" % len(cases), "расхождений: %s" % (bad or 0), not bad)
+    h = cl.req(STAGE, "/", "HEAD", headers=ck("algo_lang=uz"))
+    check("stage HEAD с uz", "200 от uz, тела нет", "статус %d, кто %s, тело %d байт" % (h.status, who(h), len(h.body)), h.status == 200 and who(h) == "uz" and not h.body)
+    a = cl.req(STAGE, "/api/v1/auth/me", headers=ck("algo_lang=uz"))
+    check("API с кукой uz идёт в сервис, а не в экраны", "порт 8000, кто-ответил (X-Stub-Who) = ru-заглушка сервисов, не uz", "порт %s, who=%s" % (a.one("x-stub-port"), who(a)), a.one("x-stub-port") == "8000" and who(a) != "uz")
+    r1 = cl.req(APP, "/", headers=ck("algo_lang=uz"))
+    check("прод (app.algolab.me) кука uz не меняет: русский контейнер", "who = ru (staging.conf не тронут)", "who=%s" % who(r1), who(r1) == "ru")
+    # journal
+    cl.req(STAGE, "/e/" + CODE2, headers=ck("algo_lang=uz"))
+    cl.req(STAGE, "/e/" + CODE2)
+    fl = frontend_lines("/e/[redacted]")
+    check("журнал: какой контейнер ответил, коды замаскированы", "в строках /e/[redacted] есть значения uz и ru (поле frontend), адресов нет", "значения: %s" % sorted(set(map(str, fl))), "uz" in fl and "ru" in fl)
+
+
+def run_uz_static(cl):
+    print("\n── UZ-INFRA: файлы сборки (/_next/static/) и «другой контейнер» ──", flush=True)
+    quiet(1)
+    ru404 = cl.req(STAGE, "/_next/static/chunks/uzonly.js", headers=ck("algo_lang=ru"))
+    uz404 = cl.req(STAGE, "/_next/static/chunks/ruonly.js", headers=ck("algo_lang=uz"))
+    check("404 у выбранного контейнера -> файл берётся у другого (обе стороны)", "ru-кука просит файл только uz-сборки -> 200 от uz; uz-кука просит файл только ru-сборки -> 200 от ru",
+          "ru->%d/%s, uz->%d/%s" % (ru404.status, who(ru404), uz404.status, who(uz404)), ru404.status == 200 and who(ru404) == "uz" and uz404.status == 200 and who(uz404) == "ru")
+    both = [cl.req(STAGE, "/_next/static/missing/x-1.js", headers=h) for h in ({}, ck("algo_lang=uz"))]
+    check("файла нет нигде -> обычный 404 (второй 404 не меняется)", "404 в обоих, X-Cache-Status не HIT", "%s, кэш %s" % ([r.status for r in both], [r.one("x-cache-status") for r in both]),
+          all(r.status == 404 and r.one("x-cache-status") != "HIT" for r in both))
+    p = cl.req(STAGE, "/_next/static/chunks/uzonly.js", "POST", headers=ck("algo_lang=ru"))
+    check("POST по статике не повторяется у другого контейнера", "404 (ответ первого), не 200 от uz", "статус %d, who=%s" % (p.status, who(p)), p.status == 404 and who(p) != "uz")
+    p1 = cl.req(STAGE, "/_next/static/chunks/uzonly.js", headers=ck("algo_lang=ru"))
+    p2 = cl.req(STAGE, "/_next/static/chunks/uzonly.js", headers=ck("algo_lang=ru"))
+    check("404 не кэшируется", "оба раза 200 из запасного пути, ни разу HIT, свои X-Stub-Rid", "кэш %s/%s, rid %s/%s" % (p1.one("x-cache-status"), p2.one("x-cache-status"), p1.one("x-stub-rid"), p2.one("x-stub-rid")),
+          "HIT" not in (p1.one("x-cache-status"), p2.one("x-cache-status")) and p1.one("x-stub-rid") != p2.one("x-stub-rid"))
+    path = "/_next/static/chunks/same-name-5e6f.js"
+    a1, a2 = cl.req(STAGE, path), cl.req(STAGE, path)
+    b1 = cl.req(STAGE, path, headers=ck("algo_lang=uz"))
+    b2 = cl.req(STAGE, path, headers=ck("algo_lang=uz"))
+    check("кэш: ключ содержит контейнер", "ru: MISS, HIT и тело ru; uz по тому же имени: свой MISS, тело uz (файл другой сборки не подменяется), затем HIT",
+          "ru %s/%s %r; uz %s/%s %r" % (a1.one("x-cache-status"), a2.one("x-cache-status"), a2.body[:12], b1.one("x-cache-status"), b2.one("x-cache-status"), b2.body[:12]),
+          (a1.one("x-cache-status"), a2.one("x-cache-status")) == ("MISS", "HIT") and a2.body.startswith(b"static") and (b1.one("x-cache-status"), b2.one("x-cache-status")) == ("MISS", "HIT") and b2.body.startswith(b"uz-static"))
+    fl = frontend_lines("/_next/static/chunks/uzonly.js")
+    check("журнал: запасной путь по статике виден", "в строках uzonly.js есть «ru>uz»", "значения: %s" % sorted(set(map(str, fl))), "ru>uz" in fl)
+
+
+def run_uz_app_errors(cl):
+    print("\n── UZ-INFRA: ответы самого приложения с 5xx не подменяются ──", flush=True)
+    for cookie, name in ((ck("algo_lang=uz"), "uz"), ({}, "ru")):
+        r5, r2 = cl.req(STAGE, "/app500", headers=cookie), cl.req(STAGE, "/app502", headers=cookie)
+        check("%s: 500 и 502 приложения проходят как есть" % name, "500 и 502 от того же контейнера, повторов нет", "%d/%s, %d/%s" % (r5.status, who(r5), r2.status, who(r2)),
+              r5.status == 500 and r2.status == 502 and who(r5) == who(r2) == name and name in r5.body.decode() and name in r2.body.decode())
+
+
+def run_uz_down(cl, mode):
+    label = {"absent": "контейнера нет (имя не находится)", "refused": "контейнер есть, порт не слушает (отказ соединения)"}[mode]
+    print("\n── UZ-INFRA: узбекский контейнер не отвечает: %s ──" % label, flush=True)
+    uz = ck("algo_lang=uz")
+    quiet(1)
+    t = time.perf_counter()
+    g = cl.req(STAGE, "/", headers=uz)
+    dt = time.perf_counter() - t
+    check("%s: GET / с uz -> русский, 200, быстро" % mode, "200 от ru, короче 4 с (connect-таймаут 2 с)", "%d, who=%s, %.2f с" % (g.status, who(g), dt), g.status == 200 and who(g) == "ru" and dt < 4)
+    hd = cl.req(STAGE, "/", "HEAD", headers=uz)
+    ec = cl.req(STAGE, "/e/" + CODE2, headers=uz)
+    dc = cl.req(STAGE, "/d/" + CODE2, headers=uz)
+    st = cl.req(STAGE, "/_next/static/chunks/dead-%s.js" % mode, headers=uz)
+    check("%s: HEAD, /e/КОД, /d/КОД и статика с uz -> русский" % mode, "все 200 от ru", "HEAD %d/%s, e %d/%s, d %d/%s, static %d/%s" % (hd.status, who(hd), ec.status, who(ec), dc.status, who(dc), st.status, who(st)),
+          all(r.status == 200 and who(r) == "ru" for r in (hd, ec, dc, st)))
+    po = cl.req(STAGE, "/", "POST", headers=uz)
+    check("%s: POST с uz не повторяется" % mode, "502 от nginx, ru-контейнер запроса не видел (нет X-Stub-Who)", "статус %d, who=%s" % (po.status, who(po)), po.status == 502 and who(po) is None)
+    rp = cl.req(STAGE, "/", "POST")
+    check("%s: POST без куки (ru) по-прежнему идёт в русский" % mode, "200 от ru", "%d/%s" % (rp.status, who(rp)), rp.status == 200 and who(rp) == "ru")
+    st, port = post_big(cl, STAGE, "/api/v1/auth/support/tickets/t1/attachments", 2_500_000, uz)
+    check("%s: снимок поддержки 2,5 МБ с uz идёт в кабинет как всегда" % mode, "200, порт 8000 (кука на него не влияет)", "%d, порт %s" % (st, port), st == 200 and port == "8000")
+    st2, _ = post_big(cl, STAGE, "/api/v1/auth/support/tickets/t1/attachments", 3_300_000, uz)
+    check("%s: больше 3 МБ — по-прежнему 413 от nginx" % mode, "413", str(st2), st2 == 413)
+    nf = cl.req(STAGE, "/_next/static/chunks/uzonly.js", headers=ck("algo_lang=ru"))
+    check("%s: файл, которого нет у ru, а другой контейнер лежит -> 404, не 502" % mode, "404", "%d" % nf.status, nf.status == 404)
+    ru = cl.req(STAGE, "/")
+    check("%s: без куки ничего не изменилось" % mode, "200 от ru", "%d/%s" % (ru.status, who(ru)), ru.status == 200 and who(ru) == "ru")
+    fl = frontend_lines("/d/[redacted]")
+    check("%s: журнал показывает запасной путь" % mode, "поле frontend = «uz>ru»", "значения: %s" % sorted(set(map(str, fl))), "uz>ru" in fl)
+
+
+def run_uz_restart(cl):
+    print("\n── UZ-INFRA: узбекский контейнер пересоздан с новым адресом (resolver valid=10s) ──", flush=True)
+    uz = ck("algo_lang=uz")
+    old = docker("inspect", "-f", "{{(index .NetworkSettings.Networks \"%s\").IPAddress}}" % NET, STUB_UZ).strip()
+    docker("rm", "-f", STUB_UZ)
+    docker("run", "-d", "--name", FILLER, "--network", NET, IMAGE, "sleep", "600")        # takes the freed address
+    start_uz()
+    new = docker("inspect", "-f", "{{(index .NetworkSettings.Networks \"%s\").IPAddress}}" % NET, STUB_UZ).strip()
+    time.sleep(12)                                                                               # longer than `valid=10s`
+    r = cl.req(STAGE, "/", headers=uz)
+    check("после пересоздания (адрес %s -> %s) через 12 с uz снова отвечает" % (old, new), "адрес сменился; 200 от uz", "%d/%s" % (r.status, who(r)), old != new and r.status == 200 and who(r) == "uz")
+    docker("rm", "-f", FILLER, check_rc=False)
+
+
 def run_live(hosts):
     target = os.environ["PROBE_TARGET"]
     addr, _, port = target.partition(":")
@@ -496,6 +674,15 @@ def main():
         run_cache(cl)
         run_gzip(cl)
         run_floods(cl)
+        run_uz_routing(cl)
+        run_uz_static(cl)
+        run_uz_app_errors(cl)
+        run_uz_restart(cl)
+        stop_uz()
+        run_uz_down(cl, "absent")
+        docker("run", "-d", "--name", DEAD_UZ, "--network", NET, "--network-alias", UZ_NAME, IMAGE, "sleep", "600")
+        quiet(11)                                                                                  # the name now resolves to a container that listens on nothing
+        run_uz_down(cl, "refused")
         run_request_id_and_logs(cl)
     finally:
         cleanup()

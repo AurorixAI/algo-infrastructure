@@ -41,6 +41,11 @@ class Watch(unittest.TestCase):
         self.assertFalse([c for c, _ in fake.calls if "frontend-uz" in c])
         self.assertEqual({v[0] for k, v in lv.items() if k.startswith("svc:")}, {0})
 
+    def test_the_stage_journal_line_with_the_new_field_frontend_is_still_read(self):
+        line = T.Parser.JSON[:-1] + ',"frontend":"uz>ru"}'
+        got = W.parse_line(line)
+        self.assertEqual((got["family"], got["status"], got["path"]), ("stage", 500, "/api/v1/auth/me"))
+
     def test_the_words_of_the_letter(self):
         self.assertEqual(W.SVC["frontend-uz"][0], "Узбекские экраны (stage)")
         self.assertIn("русские работают", W.SVC["frontend-uz"][1])

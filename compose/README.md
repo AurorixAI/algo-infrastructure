@@ -289,3 +289,18 @@ CRON_TZ=Asia/Tashkent
 ## Git-first stage releases
 
 CEO runs checks without an automatic deployment. See the current [Git-first stage runbook](../docs/releases/GIT_FIRST_STAGE.md) for committed-source exports, legacy runtime provenance, immutable image checks and separate code/database rollback.
+
+## Узбекские экраны на stage (frontend-uz): первая выкладка и откат
+
+Второй контейнер экранов `algo-preview-frontend-uz` (сборка с `ALGO_LANG=uz`) есть только на stage. nginx выбирает контейнер по куке `algo_lang`: ровно `uz` — узбекский, всё остальное (нет куки, `ru`, мусор) — русский. Если узбекский не отвечает, GET/HEAD человека с `uz` уходит в русский; POST не повторяется. Прод (`staging.conf`, `docker-compose.staging.yml`) этот контейнер не знает.
+
+Порядок первой выкладки (контейнера может ещё не быть — nginx стартует и без него, кука `uz` просто уйдёт в русский):
+
+1. Положить новый `compose/docker-compose.preview.yml` в `~/algo/algo-infrastructure/compose/` (лимиты stage: `frontend` 256 МБ, `frontend-uz` 256 МБ).
+2. Собрать и поднять только новый контейнер, остальные не трогая: `docker compose -p algo-preview -f docker-compose.preview.yml build frontend-uz`, затем `docker compose -p algo-preview -f docker-compose.preview.yml up -d --no-deps frontend-uz`. Проверка: `docker ps` (`algo-preview-frontend-uz` Up). Выкладку делает workflow `deploy` фронта (ветка develop), вручную — только если его нет.
+3. Положить новый `nginx/conf.d/preview.conf`, проверить `docker exec algo-staging-nginx nginx -t` (должно быть `test is successful`), затем `docker exec algo-staging-nginx nginx -s reload`.
+4. Проверка: `curl -s https://stage.algolab.me/api/version` → `"lang":"ru"`; с `-H 'Cookie: algo_lang=uz'` → `"lang":"uz"` и та же ревизия.
+
+Откат: вернуть прежний `preview.conf`, `nginx -t`, `nginx -s reload`; затем `docker compose -p algo-preview -f docker-compose.preview.yml stop frontend-uz` (и `rm -f`, если контейнер не нужен). Русские экраны при этом не затрагиваются ни одним из шагов.
+
+Сторож (`scripts/algo_watch.py`) знает `frontend-uz` только на stage («Узбекские экраны (stage)»); отсутствие контейнера на проде — не тревога. До первой выкладки на stage сторож сообщит, что контейнера нет: это ожидаемо, шаг 2 это закрывает.

@@ -70,7 +70,8 @@ class RequestId(unittest.TestCase):
         stage = text(STAGE)
         self.assertIn('''\'{"time":"$time_iso8601","request_id":"$request_id","host":"$host",\'''', stage)
         self.assertIn('''"request_time":$request_time,"bytes":$body_bytes_sent,\'''', stage)
-        self.assertIn('''"upstream_response_time":"$upstream_response_time","cache":"$upstream_cache_status"}\';''', stage)
+        self.assertIn('''"upstream_response_time":"$upstream_response_time","cache":"$upstream_cache_status",\'''', stage)
+        self.assertIn('''\'"frontend":"$preview_fe_served"}\';''', stage)       # UZ-INFRA: the container that answered, appended at the END
 
 
 class StaticCache(unittest.TestCase):
@@ -87,7 +88,10 @@ class StaticCache(unittest.TestCase):
             self.assertEqual(len(re.findall(r"^\s*proxy_cache\s", t, re.M)), 1, conf)
             body = dict((p, b) for _, p, b in locations(server_block(t, marker)))["/_next/static/"]
             self.assertRegex(body, rf"proxy_cache\s+{zone};")
-            self.assertIn("proxy_cache_key    $scheme$host$request_uri;", body)
+            if conf == STAGE:
+                self.assertIn("proxy_cache_key    $scheme$host$request_uri|$preview_frontend_host;", body)       # UZ-INFRA: the container is part of the key
+            else:
+                self.assertIn("proxy_cache_key    $scheme$host$request_uri;", body)
             self.assertRegex(body, r"proxy_cache_valid\s+200\s+30d;")
             self.assertNotRegex(body, r"proxy_cache_valid\s+(404|any|[^;]*\b40\d|[^;]*\b50\d)", "only a 200 is cached")
             self.assertIn("proxy_cache_lock   on;", body)

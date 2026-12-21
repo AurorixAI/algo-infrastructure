@@ -505,8 +505,57 @@ services:
       exam-service:
         condition: service_healthy
     restart: unless-stopped
-    mem_limit: 512m
-    memswap_limit: 512m  # R1-A I5: = mem_limit: a container of stage may not push its memory to the swap shared with production
+    mem_limit: 256m
+    memswap_limit: 256m  # R1-A I5: = mem_limit: a container of stage may not push its memory to the swap shared with production
+    cpus: 1.0  # R1-A I5: a ceiling for stage; builds on the server run outside it
+    cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
+    oom_score_adj: 500
+    networks:
+      - algo-internal
+      - algo-edge
+
+  # UZ-INFRA: the second container of the screens (Uzbek build). stage.algolab.me sends it the people with the cookie algo_lang=uz (nginx/conf.d/preview.conf);
+  # nobody depends on it (`depends_on` points only OUT of it) and nginx starts without it. Limits 256 + 256: the screens container peaked at 78 MiB in the load runs (artifacts/ready1).
+  frontend-uz:
+    build:
+      context: ../../preview-src/algo-front
+      dockerfile: Dockerfile
+      args:
+        # Baked into the Next.js bundle at build time. K3 P1: EMPTY = the origin the page was opened from, so one
+        # image serves any domain (prod / stage / app.). Keep these three empty in the server .env files.
+        # For staging, point to the same host the user accesses (via Nginx path).
+        NEXT_PUBLIC_AUTH_API_URL: ${NEXT_PUBLIC_AUTH_API_URL:-}
+        NEXT_PUBLIC_EXAM_API_URL: ${NEXT_PUBLIC_EXAM_API_URL:-}
+        NEXT_PUBLIC_DIAG_API_URL: ${NEXT_PUBLIC_DIAG_API_URL:-}
+        # K2-2 (B): the PUBLIC site key of the Cloudflare Turnstile widget of «Забыли пароль» (the same widget serves app. and stage.; the secret is TURNSTILE_SECRET_KEY of auth).
+        NEXT_PUBLIC_TURNSTILE_SITE_KEY: ${NEXT_PUBLIC_TURNSTILE_SITE_KEY:-}
+        # UZ-INFRA: the same sources, the Uzbek build (the language is baked in at build time; the dictionary guard `i18n:check` runs in CI).
+        ALGO_LANG: uz
+    container_name: algo-preview-frontend-uz
+    logging: *default-logging
+    environment:
+      - NODE_ENV=production
+      # Both stacks share algo-edge: pin the preview container explicitly so
+      # the server-side figure proxy cannot resolve the production alias.
+      - CONTENT_API_URL=http://algo-preview-content:8004
+      - RELEASE_SHA=${RELEASE_SHA:-unknown}
+      - RELEASE_REF=${RELEASE_REF:-unknown}
+      - RELEASED_AT=${RELEASED_AT:-unknown}
+      # K3 P2: public address of the landing (the «Нет доступа? Запросить демо» link and the old /request-demo, /register
+      # links go there). RUNTIME variable, not NEXT_PUBLIC_*: one image on every domain. Named FRONTEND_SITE_URL in the
+      # env file so it cannot be confused with SITE_URL of auth-service (the two may differ in future).
+      - SITE_URL=${FRONTEND_SITE_URL:?FRONTEND_SITE_URL is required (public landing address, e.g. https://algolab.me)}
+      - SUPPORT_EMAIL=${SUPPORT_EMAIL:-}
+    depends_on:
+      auth-service:
+        condition: service_healthy
+      diagnostic-service:
+        condition: service_healthy
+      exam-service:
+        condition: service_healthy
+    restart: unless-stopped
+    mem_limit: 256m
+    memswap_limit: 256m  # R1-A I5: = mem_limit: a container of stage may not push its memory to the swap shared with production
     cpus: 1.0  # R1-A I5: a ceiling for stage; builds on the server run outside it
     cpu_shares: 128  # R1-A I5: the weight of stage against 1024 of production
     oom_score_adj: 500

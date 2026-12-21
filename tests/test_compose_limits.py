@@ -37,7 +37,7 @@ PROD = {"auth-db": 512, "diagnostic-db": 512, "exam-db": 512, "content-db": 768,
         "auth-service": 1536, "diagnostic-service": 768, "exam-service": 1536, "content-service": 512, "frontend": 768, "nginx": 256}
 STAGE = {"auth-db": 384, "diagnostic-db": 256, "exam-db": 256, "content-db": 256,
          "auth-redis": 64, "diagnostic-redis": 64, "exam-redis": 64, "content-redis": 64,
-         "auth-service": 1536, "diagnostic-service": 512, "exam-service": 1536, "content-service": 512, "frontend": 512, "landing": 128}
+         "auth-service": 1536, "diagnostic-service": 512, "exam-service": 1536, "content-service": 512, "frontend": 256, "frontend-uz": 256, "landing": 128}
 APPS = ("auth-service", "diagnostic-service", "exam-service", "content-service", "frontend", "nginx")
 
 
@@ -79,7 +79,7 @@ class Limits(unittest.TestCase):
 
     def test_the_reason_of_oom_score_adj_is_written_once_on_top_and_the_old_lines_keep_their_order(self):
         text = (COMPOSE / "docker-compose.preview.yml").read_text(encoding="utf-8")
-        self.assertEqual(len(re.findall(r"(?m)^    oom_score_adj: 500$", text)), 14)               # the lines themselves carry no comment
+        self.assertEqual(len(re.findall(r"(?m)^    oom_score_adj: 500$", text)), 15)               # the lines themselves carry no comment
         self.assertEqual(len(re.findall(r"oom_score_adj", text.split("\nservices:\n", 1)[0])), 1)   # one comment, above the services
         self.assertEqual(len(re.findall(r"#.*oom_score_adj|oom_score_adj.*#", text)), 1)
         for name, svc in services("docker-compose.preview.yml").items():                          # the lines that stood before are not moved: the diff shows only what was added
@@ -91,7 +91,7 @@ class Limits(unittest.TestCase):
 
     def test_stage_services_keep_their_swap_equal_to_the_limit(self):
         for name, svc in services("docker-compose.preview.yml").items():
-            if name in ("auth-service", "diagnostic-service", "exam-service", "content-service", "frontend"):
+            if name in ("auth-service", "diagnostic-service", "exam-service", "content-service", "frontend", "frontend-uz"):
                 self.assertEqual(svc.get("memswap_limit"), svc["mem_limit"], name)
 
     def test_the_sum_of_the_limits(self):

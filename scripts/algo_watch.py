@@ -73,6 +73,7 @@ SVC = {  # container name without the prefix -> (name, what the centre sees)
     "exam": ("Сервис экзаменов и печати", "экзамены и печать работ не открываются"),
     "content": ("Банк задач", "задачи не загружаются в экзаменах и диагностике"),
     "frontend": ("Сервис экранов приложения", "страницы приложения не открываются"),
+    "frontend-uz": ("Узбекские экраны (stage)", "узбекские страницы на stage не открываются (русские работают: запрос уходит в запасной путь)"),
     "nginx": ("Входная дверь сайта (nginx)", "весь сайт не открывается"),
     "landing": ("Страница сайта (stage)", "посадочная страница stage не открывается"),
 }
@@ -140,7 +141,7 @@ def info_for(key):
 
 # ─────────────────────────────────────────────── containers ──
 def containers(target):
-    names = DBS + REDIS + SERVICES + (["nginx"] if target == "prod" else ["landing"])
+    names = DBS + REDIS + SERVICES + (["nginx"] if target == "prod" else ["landing", "frontend-uz"])   # UZ-INFRA: the Uzbek screens exist ONLY on stage (until П8); on prod their absence is no alarm
     return [PREFIX[target] + n for n in names]
 
 

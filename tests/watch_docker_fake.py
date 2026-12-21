@@ -18,7 +18,7 @@ def inspect_answer(argv, down=(), missing=(), restarts=None, nohealth=None, unhe
     if dead:                                                        # a lying daemon, as snapshotted on the server: stdout `[]`, rc 1, «no such FILE or directory»
         return 1, "[]\n", DEAD_ERR
     template, names = None, list(argv)
-    no_check = lambda n: n.endswith(("-nginx", "-landing", "-frontend")) if nohealth is None else n in nohealth      # the real ones: these three have no HEALTHCHECK
+    no_check = lambda n: n.endswith(("-nginx", "-landing", "-frontend", "-frontend-uz")) if nohealth is None else n in nohealth      # the real ones: these three have no HEALTHCHECK
     if names[:1] == ["-f"]:
         template, names = names[1], names[2:]
     objs, err = [], ""

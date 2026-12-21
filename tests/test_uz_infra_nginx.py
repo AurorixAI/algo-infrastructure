@@ -124,8 +124,14 @@ class Compose(unittest.TestCase):
 
     def test_the_first_release_order_and_the_way_back_are_written(self):
         r = (ROOT / "compose" / "README.md").read_text(encoding="utf-8")
-        for word in ("frontend-uz", "up -d --no-deps frontend-uz", "nginx -t", "nginx -s reload"):
-            self.assertIn(word, r, word)
+        part = r[r.index("## Узбекские экраны на stage"):]
+        # the order is the point: nginx knows the container BEFORE the release of the screens (its last step asks the site for `uz` and would fail without it); every compose command names the env file
+        steps = [part.index(s) for s in ("config --services", "nginx -t", "nginx -s reload", "develop → GitHub", "Откат узбекского целиком", "stop frontend-uz")]
+        self.assertEqual(steps, sorted(steps))
+        for line in part.splitlines():
+            for command in line.split("`")[1::2]:
+                if command.startswith("docker compose"):
+                    self.assertIn("--env-file .env.preview", command)
 
 
 if __name__ == "__main__":

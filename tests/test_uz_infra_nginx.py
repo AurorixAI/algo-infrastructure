@@ -134,5 +134,24 @@ class Compose(unittest.TestCase):
                     self.assertIn("--env-file .env.preview", command)
 
 
+class Texts(unittest.TestCase):
+    """The texts of the servers: one variable for the three services that answer people, on the stage only until the release (П8)."""
+
+    @staticmethod
+    def service(name, which):
+        body = (ROOT / "compose" / which).read_text(encoding="utf-8")
+        found = re.search(rf"^  {name}:\n(.*?)(?=^  [a-z][a-z-]*:\n|^[a-z])", body, re.S | re.M)
+        return live(found.group(1)) if found else ""
+
+    def test_the_three_services_of_the_stage_get_the_same_switch_which_the_env_file_can_turn_off(self):
+        for name in ("auth-service", "exam-service", "diagnostic-service"):
+            with self.subTest(name):
+                self.assertEqual(len(re.findall(r"ALGO_UZ_TEXTS[=:] ?\"?\$\{ALGO_UZ_TEXTS-1\}", self.service(name, "docker-compose.preview.yml"))), 1)
+        self.assertIn("ALGO_UZ_LOG_TEXT=${ALGO_UZ_LOG_TEXT-1}", self.service("auth-service", "docker-compose.preview.yml"))
+
+    def test_the_production_does_not_know_the_switch_yet(self):
+        self.assertNotIn("ALGO_UZ", (ROOT / "compose" / "docker-compose.staging.yml").read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()

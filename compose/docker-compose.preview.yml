@@ -220,6 +220,11 @@ services:
     logging: *default-logging
     environment:
       - CONSOLE_HOSTS=console.stage.algolab.me
+      # UZ: the texts of the server in Uzbek for a request with `X-Lang: uz`, on the STAGE only until the release; empty (or 0) in .env.preview = everything Russian at once.
+      # The SAME variable goes to the three services that answer people: with one of them missing its refusals stay Russian on an Uzbek screen.
+      - ALGO_UZ_TEXTS=${ALGO_UZ_TEXTS-1}
+      # the journal of the phrases left in Russian carries their text (the stage has no real people; never on the production)
+      - ALGO_UZ_LOG_TEXT=${ALGO_UZ_LOG_TEXT-1}
       - CONSOLE_URL=${CONSOLE_URL:?CONSOLE_URL is required}
       - ADMIN_NOTIFICATION_EMAIL=${ADMIN_NOTIFICATION_EMAIL:-}
       - SMTP_FROM_NAME=ALGO
@@ -306,6 +311,7 @@ services:
     init: true  # DIAG-6: reaps the sympy worker if a uvicorn worker is killed
     logging: *default-logging
     environment:
+      ALGO_UZ_TEXTS: "${ALGO_UZ_TEXTS-1}"
       REPORT_NARRATIVE_ENABLED: ${REPORT_NARRATIVE_ENABLED:-true}
       DATABASE_URL: postgresql+psycopg2://algo:${POSTGRES_PASSWORD:?required}@diagnostic-db:5432/algo_diagnostic
       REDIS_URL: redis://diagnostic-redis:6379
@@ -372,6 +378,7 @@ services:
     init: true  # R1-A I5: reaps the orphaned Chromium / node of a PDF render when a worker is killed (as diagnostic-service does, DIAG-6)
     logging: *default-logging
     environment:
+      ALGO_UZ_TEXTS: "${ALGO_UZ_TEXTS-1}"
       REPORT_NARRATIVE_ENABLED: ${REPORT_NARRATIVE_ENABLED:-true}
       DATABASE_URL: postgresql+psycopg2://algo:${POSTGRES_PASSWORD:?required}@exam-db:5432/algo_exam
       REDIS_URL: redis://exam-redis:6379
